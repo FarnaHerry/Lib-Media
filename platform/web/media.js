@@ -190,8 +190,8 @@
             if (this.video) { this.video.volume = this.volume; this.video.muted = this.muted; }
             break;
           case "bufferBudget":
-            // Web 端的 <video> 没有可配置的预取预算：**接受并忽略**（语义与 NativePlayer 的默认
-            // 实现一致，见 mediaplayer.h 的 SetBufferBudget）。读一下字段是为了照样校验载荷形状。
+            // Web 端的 <video> 没有可配置的预取预算：**接受并忽略**（语义与 PlayerBackend 的默认
+            // 实现一致，见 media_player.h 的 SetBufferBudget）。读一下字段是为了照样校验载荷形状。
             this.bufferBudgetSeconds = args.requireField("seconds").requireDouble();
             break;
           case "poll": if (this.ready) this.send("update"); break;
