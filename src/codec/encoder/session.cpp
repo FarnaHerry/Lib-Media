@@ -1,4 +1,5 @@
 #include "session.h"
+#include "format/platform_video_storage.h"
 
 #include <algorithm>
 #include <cstring>
@@ -11,7 +12,10 @@ struct SessionFailure { CodecError error; };
 void Reject(const char* message) { throw SessionFailure{Error(CodecErrorCode::InvalidData, message)}; }
 }
 AudioEncoderState::AudioEncoderState(AudioEncoderConfig config, AudioEncoderFactory factory)
-    : config_(std::move(config)), factory_(std::move(factory)) {}
+    : config_(std::move(config)), factory_(std::move(factory)),
+      block_samples_(AudioEncoderBlockSamples(config_.codec)),
+      sample_stride_(config_.input.ChannelCount() * config_.input.BytesPerSample()),
+      assembly_(block_samples_ * sample_stride_) {}
 
 CodecResult<std::shared_ptr<AudioEncoderState>> AudioEncoderState::Create(AudioEncoderConfig config, AudioEncoderFactory factory) {
   using R = CodecResult<std::shared_ptr<AudioEncoderState>>;
@@ -96,11 +100,11 @@ CodecResult<SubmitStatus> AudioEncoderState::Submit(const AudioFrame& frame) {
   if (!frame.Validate() || frame.format != config_.input || !pts)
     return R::Failure(Error(CodecErrorCode::InvalidData, "Invalid PCM frame or encoder input format"));
   const auto count = frame.sample_count;
-  const auto bytes = std::size_t(count) * config_.input.ChannelCount() * 2;
+  const auto bytes = std::size_t(count) * sample_stride_;
   if (bytes > config_.limits.input_bytes)
     return R::Failure(Error(CodecErrorCode::InvalidData, "PCM frame exceeds input byte limit"));
   const auto maximum = std::numeric_limits<std::int64_t>::max();
-  if (input_samples_ > std::uint64_t(maximum - 1023) - count || pts->ticks > maximum - count ||
+  if (input_samples_ > std::uint64_t(maximum - block_samples_ + 1) - count || pts->ticks > maximum - count ||
       (input_start_ && (input_start_->ticks > maximum - std::int64_t(input_samples_) ||
           pts->ticks != input_start_->ticks + std::int64_t(input_samples_))))
     return R::Failure(Error(CodecErrorCode::InvalidData, "PCM timestamps must be contiguous and fit the sample timeline"));
@@ -163,7 +167,7 @@ AudioEncoderState::Retired AudioEncoderState::Clear() {
   retired.reservations.swap(reservations_);
   assembly_samples_ = 0;
   input_samples_ = submitted_samples_ = encoded_samples_ = 0;
-  input_start_.reset(); last_packet_pts_.reset(); format_.reset();
+  input_start_.reset(); next_packet_pts_.reset(); format_.reset();
   waiting_credit_ = finish_sent_ = eos_queued_ = extra_reserved_ = false;
   return retired;
 }
@@ -269,8 +273,8 @@ void AudioEncoderState::Run(bool capacity) {
     std::lock_guard lock(mutex_);
     terminal = phase_ == Phase::Closed || phase_ == Phase::Failed;
     if (!terminal && (phase_ == Phase::Running || phase_ == Phase::Draining) && !eos_queued_ &&
-        ((!waiting_credit_ && (!input_.empty() || assembly_samples_ == 1024)) ||
-            (submitted_samples_ > encoded_samples_ && !waiting_credit_) ||
+        ((!waiting_credit_ && (!input_.empty() || assembly_samples_ == block_samples_)) ||
+            (config_.codec == CodecId::Aac && submitted_samples_ > encoded_samples_ && !waiting_credit_) ||
             (phase_ == Phase::Draining && (!waiting_credit_ || finish_sent_)))) ScheduleLocked(2);
   }
   if (terminal) Cleanup();
@@ -278,11 +282,11 @@ void AudioEncoderState::Run(bool capacity) {
 void AudioEncoderState::End(AudioEncoderEnd end) {
   if (eos_queued_) return;
   if (phase_ != Phase::Draining || !input_.empty() || assembly_samples_ || (input_samples_ && !finish_sent_))
-    Reject("AAC encoder ended before draining accepted PCM");
+    Reject("Audio encoder ended before draining accepted PCM");
   if (!input_samples_) end = {0, 0};
   else if (end.padding_samples) {
     const auto fill = submitted_samples_ - input_samples_;
-    if (*end.padding_samples > UINT64_MAX - fill) Reject("AAC padding count overflow");
+    if (*end.padding_samples > UINT64_MAX - fill) Reject("Audio encoder padding count overflow");
     *end.padding_samples += fill;
   }
   if (end.priming_samples && !end.padding_samples && *end.priming_samples <= encoded_samples_ &&
@@ -294,7 +298,7 @@ void AudioEncoderState::End(AudioEncoderEnd end) {
       (end.priming_samples && end.padding_samples &&
       (*end.priming_samples > encoded_samples_ || *end.padding_samples > encoded_samples_ - *end.priming_samples ||
           encoded_samples_ - *end.priming_samples - *end.padding_samples != input_samples_)))
-    Reject("Platform AAC sample accounting is inconsistent");
+    Reject("Audio encoder sample accounting is inconsistent");
   output_.push_back(AudioEncodeSummary{input_start_, input_samples_, encoded_samples_, end.priming_samples, end.padding_samples});
   output_.push_back(EndOfStream{});
   reservations_.clear();
@@ -307,33 +311,36 @@ void AudioEncoderState::Publish(AudioEncoderBackendOutput value, std::uint64_t g
   if (auto* format = std::get_if<AudioEncodeFormat>(&value)) {
     auto valid = ValidateAudioEncodeFormat(*format, config_);
     if (!valid.Succeeded()) throw SessionFailure{valid.Error()};
-    if (format_ && *format_ != *format) Reject("AAC format changed during encoding");
+    if (format_ && *format_ != *format) Reject("Audio format changed during encoding");
     if (!format_) { format_ = *format; output_.push_back(std::move(*format)); wake_pending_ = true; }
   } else if (auto* packet = std::get_if<EncodedPacket>(&value)) {
     const auto size = packet->data.AsBytes().size();
     const auto pts = packet->pts.Rescale(config_.input.sample_rate);
     const auto dts = packet->dts ? packet->dts->Rescale(config_.input.sample_rate) : std::optional<MediaTimestamp>{};
+    const auto length = config_.codec == CodecId::Aac ? std::optional{MediaTimestamp{block_samples_, config_.input.sample_rate}} :
+        packet->duration ? packet->duration->Rescale(config_.input.sample_rate) : std::nullopt;
     const auto anchor = input_start_ ? input_start_->ticks : 0;
     auto fits = [anchor](std::int64_t ticks) {
       return (anchor <= 0 || ticks <= INT64_MAX - anchor) && (anchor >= 0 || ticks >= INT64_MIN - anchor);
     };
-    if (!format_ || !input_start_ || !size || size > kAudioEncoderPacketBytes || reservations_.empty() || !pts ||
+    if (!format_ || !input_start_ || !size || size > kAudioEncoderPacketBytes || reservations_.empty() || !pts || !length ||
+        length->ticks <= 0 || length->ticks > block_samples_ ||
         (packet->dts && !dts) || !fits(pts->ticks) || (dts && !fits(dts->ticks)) ||
-        (last_packet_pts_ && (last_packet_pts_->ticks > INT64_MAX - 1024 || pts->ticks != last_packet_pts_->ticks + 1024)) ||
-        encoded_samples_ > UINT64_MAX - 1024)
-      Reject("AAC packet exceeds reserved storage or has invalid timing");
+        (next_packet_pts_ && pts->ticks != *next_packet_pts_) || pts->ticks > INT64_MAX - length->ticks ||
+        encoded_samples_ > UINT64_MAX - std::uint64_t(length->ticks))
+      Reject("Audio packet exceeds reserved storage or has invalid timing");
     auto credit = std::move(reservations_.front());
     reservations_.pop_front();
     credit->Shrink(size);
     struct Storage { std::shared_ptr<Credit> credit; BufferReference bytes; };
     auto storage = std::make_shared<Storage>(Storage{credit, packet->data});
     packet->data = BufferReference(storage->bytes.AsBytes(), storage);
-    last_packet_pts_ = pts;
+    next_packet_pts_ = pts->ticks + length->ticks;
     packet->pts = {pts->ticks + anchor, config_.input.sample_rate};
     if (dts) packet->dts = MediaTimestamp{dts->ticks + anchor, config_.input.sample_rate};
-    packet->duration = MediaTimestamp{1024, config_.input.sample_rate};
-    packet->key_frame = true;
-    encoded_samples_ += 1024;
+    packet->duration = length;
+    if (config_.codec == CodecId::Aac) packet->key_frame = true;
+    encoded_samples_ += length->ticks;
     output_.push_back(std::move(*packet));
     wake_pending_ = true;
   } else End(std::get<AudioEncoderEnd>(value));
@@ -352,22 +359,22 @@ void AudioEncoderState::Process(std::uint64_t generation) {
     {
       std::lock_guard lock(mutex_);
       if (generation != generation_ || (phase_ != Phase::Running && phase_ != Phase::Draining)) return;
-      const auto stride = config_.input.ChannelCount() * 2;
-      while (assembly_samples_ < 1024 && !input_.empty()) {
+      while (assembly_samples_ < block_samples_ && !input_.empty()) {
         auto& input = input_.front();
         const auto bytes = input.data.AsBytes().subspan(input.offset);
-        const auto count = std::min<std::size_t>(1024 - assembly_samples_, bytes.size() / stride);
-        std::memcpy(assembly_.data() + assembly_samples_ * stride, bytes.data(), count * stride);
+        const auto count = std::min<std::size_t>(block_samples_ - assembly_samples_, bytes.size() / sample_stride_);
+        std::memcpy(assembly_.data() + assembly_samples_ * sample_stride_, bytes.data(), count * sample_stride_);
         assembly_samples_ += static_cast<std::uint32_t>(count);
-        input.offset += count * stride;
+        input.offset += count * sample_stride_;
         if (input.offset == input.data.AsBytes().size()) input_.pop_front();
       }
-      if (phase_ == Phase::Draining && input_.empty() && assembly_samples_ && assembly_samples_ < 1024) {
-        std::fill(assembly_.begin() + assembly_samples_ * stride, assembly_.begin() + 1024 * stride, std::byte{});
-        assembly_samples_ = 1024;
+      const bool tail = phase_ == Phase::Draining && input_.empty();
+      if (tail && config_.codec == CodecId::Aac && assembly_samples_ && assembly_samples_ < block_samples_) {
+        std::fill(assembly_.begin() + assembly_samples_ * sample_stride_, assembly_.end(), std::byte{});
+        assembly_samples_ = block_samples_;
       }
       waiting_credit_ = false;
-      if (assembly_samples_ == 1024) {
+      if (assembly_samples_ == block_samples_ || (tail && assembly_samples_)) {
         if (!extra_reserved_) {
           while (reservations_.size() < kAudioEncoderExtraPackets) {
             auto extra = Reserve(output_budget_, kAudioEncoderPacketBytes, config_.limits.output_items, config_.limits.output_bytes);
@@ -387,13 +394,13 @@ void AudioEncoderState::Process(std::uint64_t generation) {
       }
     }
     if (submit) {
-      auto result = backend_->Submit(std::span(assembly_).first(config_.input.ChannelCount() * 2 * 1024), 1024,
+      auto result = backend_->Submit(std::span(assembly_).first(assembly_samples_ * sample_stride_), assembly_samples_,
           static_cast<std::int64_t>(submitted_samples_));
       if (!result.Succeeded()) { Fail(result.Error(), generation); return; }
       std::lock_guard lock(mutex_);
       if (generation != generation_) return;
       if (result.Value() == SubmitStatus::WouldBlock) { reservations_.pop_back(); return; }
-      submitted_samples_ += 1024;
+      submitted_samples_ += assembly_samples_;
       assembly_samples_ = 0;
     } else if (finish) {
       auto result = backend_->Finish();
@@ -483,6 +490,7 @@ CodecResult<SubmitStatus> VideoEncoderState::Submit(const VideoFrame& frame) {
   const auto pts = frame.pts.Rescale(1000000);
   const auto duration = frame.duration ? frame.duration->Rescale(1000000) : std::optional<MediaTimestamp>{};
   if (!frame.Validate() || frame.format != config_.input || !pts ||
+      frame.Storage() != config_.input_storage ||
       (frame.duration && (!duration || duration->ticks <= 0)) ||
       (last_input_pts_ && frame.pts.Compare(*last_input_pts_) != 1) ||
       (last_micro_pts_ && pts->ticks <= *last_micro_pts_) ||
@@ -491,25 +499,33 @@ CodecResult<SubmitStatus> VideoEncoderState::Submit(const VideoFrame& frame) {
   try {
     auto credit = Reserve(input_budget_, frame_bytes_, config_.limits.input_items, config_.limits.input_bytes);
     if (!credit) return R::Success(SubmitStatus::WouldBlock);
-    struct Storage { std::shared_ptr<Credit> credit; Bytes bytes; };
-    auto owner = std::make_shared<Storage>(Storage{credit, Bytes(frame_bytes_)});
-    CopyVideoEncoderPixels(frame, config_.input.pixel_format, owner->bytes);
-    const auto width = config_.input.width, height = config_.input.height;
-    const auto luma = std::size_t(width) * height;
-    BufferReference pixels(owner->bytes, owner);
-    VideoFrame copy{config_.input, frame.pts, frame.duration, {{pixels.Slice(0, luma), width, 1}}};
-    if (config_.input.pixel_format == VideoPixelFormat::NV12)
-      copy.planes.push_back({pixels.Slice(luma, luma / 2), width, 2});
-    else {
-      copy.planes.push_back({pixels.Slice(luma, luma / 4), width / 2, 1});
-      copy.planes.push_back({pixels.Slice(luma + luma / 4, luma / 4), width / 2, 1});
+    VideoFrame copy{config_.input, frame.pts, frame.duration, {}};
+    if (frame.Storage() == VideoStorage::Platform) {
+      copy = frame;
+      VideoFrameAccess::RetainPlatformStorage(copy, credit);
+    } else {
+      struct Storage { std::shared_ptr<Credit> credit; Bytes bytes; };
+      auto owner = std::make_shared<Storage>(Storage{credit, Bytes(frame_bytes_)});
+      const auto layout = config_.input.pixel_format;
+      CopyVideoEncoderPixels(frame, layout, owner->bytes);
+      const auto sample = VideoComponentBytes(layout);
+      const auto row = std::size_t(config_.input.width) * sample;
+      const auto luma = row * config_.input.height;
+      BufferReference pixels(owner->bytes, owner);
+      copy.planes.push_back({pixels.Slice(0, luma), row, sample});
+      if (layout != VideoPixelFormat::I420)
+        copy.planes.push_back({pixels.Slice(luma, frame_bytes_ - luma), row, sample * 2});
+      else {
+        copy.planes.push_back({pixels.Slice(luma, luma / 4), row / 2, 1});
+        copy.planes.push_back({pixels.Slice(luma + luma / 4, luma / 4), row / 2, 1});
+      }
     }
     ScheduleLocked(); input_.push_back(std::move(copy));
     if (!origin_) origin_ = pts->ticks;
     last_micro_pts_ = pts->ticks; last_input_pts_ = frame.pts; credit->notify = true;
     return R::Success(SubmitStatus::Accepted);
   } catch (const std::bad_alloc&) {
-    return R::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot copy video encoder input"));
+    return R::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot retain video encoder input"));
   }
 }
 CodecResult<std::optional<VideoEncodeOutput>> VideoEncoderState::Read() {
@@ -553,7 +569,7 @@ VideoEncoderState::Retired VideoEncoderState::Clear() {
   Retired retired;
   retired.input.swap(input_); retired.output.swap(output_); retired.pending.swap(pending_);
   origin_.reset(); last_micro_pts_.reset(); last_input_pts_.reset(); last_dts_.reset(); format_.reset();
-  waiting_credit_ = finish_sent_ = eos_queued_ = key_requested_ = false; needs_idr_ = true; b_run_ = 0;
+  waiting_credit_ = finish_sent_ = eos_queued_ = key_requested_ = false; needs_key_frame_ = true; b_run_ = 0;
   return retired;
 }
 void VideoEncoderState::Fail(CodecError error, std::uint64_t generation) {
@@ -654,16 +670,21 @@ void VideoEncoderState::Publish(VideoEncoderBackendOutput value, std::uint64_t g
   if (auto* format = std::get_if<VideoEncodeFormat>(&value)) {
     auto parsed = ReadVideoEncodeFormat(format->initialization_data, config_);
     if (!parsed.Succeeded()) throw SessionFailure{parsed.Error()};
-    if (parsed.Value() != *format || (format_ && *format_ != *format)) Reject("H.264 format is invalid or changed during encoding");
+    if (parsed.Value() != *format || (format_ && *format_ != *format)) Reject("Video format is invalid or changed during encoding");
     if (!format_) { format_ = *format; output_.push_back(std::move(*format)); wake_pending_ = true; }
   } else if (auto* packet = std::get_if<EncodedPacket>(&value)) {
     auto size = packet->data.AsBytes().size();
     const auto pts = packet->pts.Rescale(1000000);
-    const auto dts = packet->dts ? packet->dts->Rescale(1000000) : std::optional<MediaTimestamp>{};
+    auto dts = packet->dts ? packet->dts->Rescale(1000000) : std::optional<MediaTimestamp>{};
+    const bool prores = config_.codec == CodecId::ProRes;
     if (size > config_.max_packet_bytes)
-      throw SessionFailure{Error(CodecErrorCode::ResourceExhausted, "H.264 output exceeds the reserved packet bound")};
+      throw SessionFailure{Error(CodecErrorCode::ResourceExhausted, "Video output exceeds the reserved packet bound")};
     if (!format_ || !origin_ || !size || !pts || (packet->dts && !dts))
-      Reject("H.264 output has missing configuration or invalid timing");
+      Reject("Video output has missing configuration or invalid timing");
+    if (prores) {
+      if (dts && *dts != *pts) Reject("ProRes decode and presentation timestamps must match");
+      dts = pts;
+    }
     auto found = pending_.find(pts->ticks);
     if (found == pending_.end()) {
       std::string timing = std::to_string(pts->ticks) + "; pending";
@@ -672,24 +693,24 @@ void VideoEncoderState::Publish(VideoEncoderBackendOutput value, std::uint64_t g
         timing += " " + std::to_string(value);
         if (++count == 4) break;
       }
-      throw SessionFailure{Error(CodecErrorCode::InvalidData, "H.264 output PTS does not match an accepted picture", std::move(timing))};
+      throw SessionFailure{Error(CodecErrorCode::InvalidData, "Video output PTS does not match an accepted picture", std::move(timing))};
     }
     auto picture = InspectVideoEncoderPacket(*packet, *format_);
     if (!picture.Succeeded()) throw SessionFailure{picture.Error()};
     if (picture.Value().headers) {
-      auto normalized = NormalizeVideoEncoderPacket(packet->data.AsBytes(), 4, config_.max_packet_bytes, true);
+      auto normalized = NormalizeVideoEncoderPacket(packet->data.AsBytes(), 4, config_.max_packet_bytes, config_.codec, true);
       if (!normalized.Succeeded()) throw SessionFailure{normalized.Error()};
       packet->data = Own(std::move(normalized).Value()); size = packet->data.AsBytes().size();
     }
-    if (needs_idr_ && !picture.Value().key_frame) Reject("H.264 stream must start with an IDR picture");
-    needs_idr_ = false;
+    if (needs_key_frame_ && !picture.Value().key_frame) Reject("Video stream must start with a random-access picture");
+    needs_key_frame_ = false;
     b_run_ = picture.Value().b_frame ? b_run_ + 1 : 0;
     if (config_.max_b_frames && b_run_ > *config_.max_b_frames)
-      throw SessionFailure{Error(CodecErrorCode::Unsupported, "H.264 encoder exceeded the requested B-picture bound")};
+      throw SessionFailure{Error(CodecErrorCode::Unsupported, "Video encoder exceeded the requested B-picture bound")};
     if (dts) {
       if ((last_dts_ && dts->ticks <= *last_dts_) ||
           (*origin_ > 0 && dts->ticks > INT64_MAX - *origin_) ||
-          (*origin_ < 0 && dts->ticks < INT64_MIN - *origin_)) Reject("H.264 DTS is nonincreasing or overflows the input timeline");
+          (*origin_ < 0 && dts->ticks < INT64_MIN - *origin_)) Reject("Video DTS is nonincreasing or overflows the input timeline");
       last_dts_ = dts->ticks;
       packet->dts = MediaTimestamp{dts->ticks + *origin_, 1000000};
     }
@@ -699,10 +720,11 @@ void VideoEncoderState::Publish(VideoEncoderBackendOutput value, std::uint64_t g
     auto storage = std::make_shared<Storage>(Storage{timing.credit, packet->data});
     packet->data = BufferReference(storage->bytes.AsBytes(), storage);
     packet->pts = timing.pts; packet->duration = timing.duration; packet->key_frame = picture.Value().key_frame;
+    if (prores) packet->dts = timing.pts;
     output_.push_back(std::move(*packet)); wake_pending_ = true;
   } else {
     if (phase_ != Phase::Draining || !input_.empty() || !pending_.empty() || (origin_ && !finish_sent_))
-      Reject("H.264 encoder ended before emitting every accepted picture");
+      Reject("Video encoder ended before emitting every accepted picture");
     output_.push_back(EndOfStream{}); eos_queued_ = true; wake_pending_ = true;
   }
 }

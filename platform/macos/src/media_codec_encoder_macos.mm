@@ -1,8 +1,11 @@
 #include "codec/encoder/backend.h"
+#include "format/platform_video_storage.h"
+#include "media_video_macos.h"
 
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <mutex>
 #include <type_traits>
 #import <AudioToolbox/AudioToolbox.h>
@@ -161,40 +164,60 @@ public:
       config_ = config; config_.wakeup = {}; config_.cleanup_completed = {};
       if (config.max_b_frames.value_or(0))
         throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, "VideoToolbox cannot enforce a numeric consecutive B-picture bound")};
+      const bool hevc = config.codec == CodecId::Hevc;
+      const bool prores = config.codec == CodecId::ProRes;
+      const auto codec = prores ? ProResCodecType(config.prores_sample_entry) : hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+      NSDictionary* attributes = prores ? @{
+        (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(IsProRes4444(config.prores_sample_entry) ? kCVPixelFormatType_4444AYpCbCr16 :
+            kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange)
+      } : nil;
+      // The hardware encoder can corrupt packed 16-bit AYUV alpha. The software encoder preserves it.
+      NSDictionary* specification = IsProRes4444(config.prores_sample_entry) ? @{
+        (__bridge NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @NO
+      } : nil;
       VideoStatus(VTCompressionSessionCreate(kCFAllocatorDefault, config.input.width, config.input.height,
-          kCMVideoCodecType_H264, nullptr, nullptr, nullptr, Output, this, &session_),
-          "Cannot create H.264 compression session", CodecErrorCode::Unsupported);
-      const auto profile = config.profile == H264Profile::Baseline ? kVTProfileLevel_H264_Baseline_AutoLevel :
-          config.profile == H264Profile::Main ? kVTProfileLevel_H264_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel;
-      Property(kVTCompressionPropertyKey_ProfileLevel, profile);
-      const bool reorder = config.profile != H264Profile::Baseline && !config.max_b_frames;
-      Property(kVTCompressionPropertyKey_AllowFrameReordering, reorder ? kCFBooleanTrue : kCFBooleanFalse);
-      Property(kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
-      Integer(kVTCompressionPropertyKey_AverageBitRate, config.bitrate);
-      Integer(kVTCompressionPropertyKey_MaxKeyFrameInterval, config.key_frame_interval);
-      Integer(kVTCompressionPropertyKey_MaxFrameDelayCount, static_cast<std::int32_t>(VideoEncoderWindow(config) - 1));
+          codec, (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, nullptr, Output, this, &session_),
+          "Cannot create video compression session", CodecErrorCode::Unsupported);
+      if (!prores) {
+        const bool ten_bit = config.input.pixel_format == VideoPixelFormat::P010;
+        const auto profile = hevc ? (ten_bit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) :
+            config.profile == H264Profile::Baseline ? kVTProfileLevel_H264_Baseline_AutoLevel :
+            config.profile == H264Profile::Main ? kVTProfileLevel_H264_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel;
+        Property(kVTCompressionPropertyKey_ProfileLevel, profile);
+        const bool reorder = (hevc || config.profile != H264Profile::Baseline) && !config.max_b_frames;
+        Property(kVTCompressionPropertyKey_AllowFrameReordering, reorder ? kCFBooleanTrue : kCFBooleanFalse);
+        Property(kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
+        VideoStatus(SetInteger(kVTCompressionPropertyKey_AverageBitRate, config.bitrate),
+                    "VideoToolbox rejected AverageBitRate", CodecErrorCode::Unsupported);
+        VideoStatus(SetInteger(kVTCompressionPropertyKey_MaxKeyFrameInterval, config.key_frame_interval),
+                    "VideoToolbox rejected MaxKeyFrameInterval", CodecErrorCode::Unsupported);
+      }
+      frame_window_ = VideoEncoderWindow(config);
+      if (config.input_storage == VideoStorage::Platform) {
+        const auto bytes = VideoImageBytes(config.input.width, config.input.height, config.input.pixel_format);
+        frame_window_ = std::min({frame_window_, config.limits.input_items, config.limits.input_bytes / bytes});
+      }
+      const auto delay_status = SetInteger(kVTCompressionPropertyKey_MaxFrameDelayCount,
+                                          static_cast<std::int32_t>(frame_window_ - 1));
+      needs_progress_flush_ = delay_status == kVTPropertyNotSupportedErr;
+      if (!needs_progress_flush_) {
+        VideoStatus(delay_status, "VideoToolbox rejected MaxFrameDelayCount", CodecErrorCode::Unsupported);
+      }
       const double rate = double(config.frame_rate_numerator) / config.frame_rate_denominator;
       auto number = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &rate);
       if (!number) throw std::bad_alloc();
       const auto status = VTSessionSetProperty(session_, kVTCompressionPropertyKey_ExpectedFrameRate, number);
       CFRelease(number);
-      VideoStatus(status, "Cannot configure H.264 frame rate", CodecErrorCode::Unsupported);
+      VideoStatus(status, "Cannot configure video frame rate", CodecErrorCode::Unsupported);
       if (config.input.primaries != ColorPrimaries::Unknown)
         Property(kVTCompressionPropertyKey_ColorPrimaries, Primaries(config.input.primaries));
       if (config.input.transfer != ColorTransfer::Unknown)
         Property(kVTCompressionPropertyKey_TransferFunction, Transfer(config.input.transfer));
       if (config.input.matrix != ColorMatrix::Unknown)
         Property(kVTCompressionPropertyKey_YCbCrMatrix, Matrix(config.input.matrix));
-      CFTypeRef actual = nullptr;
-      VideoStatus(VTSessionCopyProperty(session_, kVTCompressionPropertyKey_AverageBitRate, kCFAllocatorDefault, &actual),
-          "Cannot verify H.264 bitrate", CodecErrorCode::Unsupported);
-      std::int64_t bitrate = 0;
-      const bool matches = actual && CFGetTypeID(actual) == CFNumberGetTypeID() &&
-          CFNumberGetValue(static_cast<CFNumberRef>(actual), kCFNumberSInt64Type, &bitrate) && bitrate == config.bitrate;
-      if (actual) CFRelease(actual);
-      if (!matches) throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, "VideoToolbox changed the requested bitrate")};
-      VideoStatus(VTCompressionSessionPrepareToEncodeFrames(session_), "Cannot prepare H.264 compression", CodecErrorCode::Unsupported);
-      scratch_.resize(std::size_t(config.input.width) * config.input.height * 3 / 2);
+      VideoStatus(VTCompressionSessionPrepareToEncodeFrames(session_), "Cannot prepare video compression", CodecErrorCode::Unsupported);
+      if (config.input_storage == VideoStorage::Cpu)
+        scratch_.resize(VideoImageBytes(config.input.width, config.input.height, config.input.pixel_format));
     });
   }
   CodecResult<SubmitStatus> Submit(const VideoFrame& frame) override {
@@ -202,42 +225,12 @@ public:
       {
         std::lock_guard lock(output_mutex_);
         if (failure_) throw VideoToolboxFailure{*failure_};
-        if (pending_frames_ >= VideoEncoderWindow(config_)) return SubmitStatus::WouldBlock;
+        if (pending_frames_.size() >= frame_window_) return SubmitStatus::WouldBlock;
       }
-      CVPixelBufferRef pixel = nullptr;
-      const auto type = config_.input.range == ColorRange::Full ?
-          kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-      auto surface = CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-      if (!surface) throw std::bad_alloc();
-      const void* keys[]{kCVPixelBufferIOSurfacePropertiesKey};
-      const void* values[]{surface};
-      auto attributes = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-      if (surface) CFRelease(surface);
-      if (!attributes) throw std::bad_alloc();
-      const auto created = CVPixelBufferCreate(kCFAllocatorDefault, config_.input.width, config_.input.height, type, attributes, &pixel);
-      if (attributes) CFRelease(attributes);
-      VideoStatus(created, "Cannot allocate H.264 NV12 input");
-      std::unique_ptr<std::remove_pointer_t<CVPixelBufferRef>, decltype(&CVPixelBufferRelease)> owner(pixel, CVPixelBufferRelease);
-      VideoStatus(CVPixelBufferLockBaseAddress(pixel, 0), "Cannot map H.264 NV12 input");
-      CopyVideoEncoderPixels(frame, VideoPixelFormat::NV12, scratch_);
-      bool valid = CVPixelBufferGetPlaneCount(pixel) == 2;
-      for (std::size_t plane = 0; valid && plane < 2; ++plane) {
-        auto* target = static_cast<std::byte*>(CVPixelBufferGetBaseAddressOfPlane(pixel, plane));
-        const auto stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, plane);
-        const auto rows = plane ? config_.input.height / 2 : config_.input.height;
-        valid = target && stride >= config_.input.width && CVPixelBufferGetHeightOfPlane(pixel, plane) >= rows;
-        if (valid) for (std::size_t y = 0; y < rows; ++y)
-          std::memcpy(target + y * stride, scratch_.data() + (plane ? std::size_t(config_.input.width) * config_.input.height : 0) +
-              y * config_.input.width, config_.input.width);
-      }
-      VideoStatus(CVPixelBufferUnlockBaseAddress(pixel, 0), "Cannot unmap H.264 NV12 input");
-      if (!valid) throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, "VideoToolbox returned an unsupported input plane layout")};
-      if (config_.input.primaries != ColorPrimaries::Unknown)
-        CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey, Primaries(config_.input.primaries), kCVAttachmentMode_ShouldPropagate);
-      if (config_.input.transfer != ColorTransfer::Unknown)
-        CVBufferSetAttachment(pixel, kCVImageBufferTransferFunctionKey, Transfer(config_.input.transfer), kCVAttachmentMode_ShouldPropagate);
-      if (config_.input.matrix != ColorMatrix::Unknown)
-        CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey, Matrix(config_.input.matrix), kCVAttachmentMode_ShouldPropagate);
+      const bool platform_storage = frame.Storage() == VideoStorage::Platform;
+      auto owner = platform_storage ? PixelBufferOwner(nullptr, CVPixelBufferRelease) : CopyCpuInput(frame);
+      const auto pixel = platform_storage ? macos::PixelBuffer(frame) : owner.get();
+      if (!pixel) throw VideoToolboxFailure{Error(CodecErrorCode::InvalidArgument, "Missing VideoToolbox input image")};
       CFDictionaryRef properties = nullptr;
       if (key_requested_) {
         const void* option_keys[]{kVTEncodeFrameOptionKey_ForceKeyFrame};
@@ -245,21 +238,25 @@ public:
         properties = CFDictionaryCreate(kCFAllocatorDefault, option_keys, option_values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         if (!properties) throw std::bad_alloc();
       }
+      const std::unique_ptr<std::remove_pointer_t<CFDictionaryRef>, decltype(&CFRelease)>
+          owned_properties(properties, CFRelease);
       const auto duration = frame.duration ? frame.duration->Rescale(1000000) : std::optional<MediaTimestamp>{};
+      void* source_frame;
       {
-        std::lock_guard lock(output_mutex_); ++pending_frames_;
+        std::lock_guard lock(output_mutex_);
+        // Keep the image and its queue reservations until this submission completes.
+        source_frame = &pending_frames_.emplace_back(VideoFrameAccess::PlatformStorage(frame));
       }
       VTEncodeInfoFlags flags = 0;
       const auto status = VTCompressionSessionEncodeFrame(session_, pixel, CMTimeMake(frame.pts.ticks, 1000000),
-          duration ? CMTimeMake(duration->ticks, 1000000) : kCMTimeInvalid, properties, nullptr, &flags);
-      if (properties) CFRelease(properties);
-      if (status) {
+          duration ? CMTimeMake(duration->ticks, 1000000) : kCMTimeInvalid, owned_properties.get(), source_frame, &flags);
+      if (status || (flags & kVTEncodeInfo_FrameDropped)) {
+        PlatformFrameLease completed;
         std::lock_guard lock(output_mutex_);
-        if (pending_frames_) --pending_frames_;
-        throw VideoToolboxFailure{Error(CodecErrorCode::PlatformFailure, "VideoToolbox rejected a picture", std::to_string(status))};
-      }
-      if (flags & kVTEncodeInfo_FrameDropped)
+        TakePendingFrame(source_frame, completed);
+        VideoStatus(status, "VideoToolbox rejected a picture");
         throw VideoToolboxFailure{Error(CodecErrorCode::InvalidData, "VideoToolbox dropped an accepted picture")};
+      }
       key_requested_ = false;
       return SubmitStatus::Accepted;
     });
@@ -269,13 +266,28 @@ public:
     using R = CodecResult<std::optional<VideoEncoderBackendOutput>>;
     if (failure_) return R::Failure(*failure_);
     if (!output_.empty()) { auto value = std::move(output_.front()); output_.pop_front(); return R::Success(std::move(value)); }
-    if (finished_ && !pending_frames_ && !eos_) { eos_ = true; return R::Success(VideoEncoderEnd{}); }
+    if (finished_ && pending_frames_.empty() && !eos_) { eos_ = true; return R::Success(VideoEncoderEnd{}); }
     return R::Success(std::nullopt);
   }
-  CodecResult<void> RequestKeyFrame() override { key_requested_ = true; return CodecResult<void>::Success(); }
+  CodecResult<void> RequestKeyFrame() override {
+    key_requested_ = config_.codec != CodecId::ProRes;
+    return CodecResult<void>::Success();
+  }
+  CodecResult<void> FlushPending() override {
+    return VideoGuard<void>([&] {
+      if (!needs_progress_flush_) return;
+      {
+        std::lock_guard lock(output_mutex_);
+        if (pending_frames_.empty()) return;
+      }
+      // VideoToolbox can invoke the output callback while completing pending frames.
+      VideoStatus(VTCompressionSessionCompleteFrames(session_, kCMTimeInvalid),
+                  "Cannot make progress on pending video frames");
+    });
+  }
   CodecResult<SubmitStatus> Finish() override {
     const auto status = VTCompressionSessionCompleteFrames(session_, kCMTimeInvalid);
-    if (status) return CodecResult<SubmitStatus>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot drain H.264 compression", std::to_string(status)));
+    if (status) return CodecResult<SubmitStatus>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot drain video compression", std::to_string(status)));
     finished_ = true;
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
@@ -288,22 +300,96 @@ public:
       status = VTCompressionSessionCompleteFrames(session_, kCMTimeInvalid);
       VTCompressionSessionInvalidate(session_); CFRelease(session_); session_ = nullptr;
     }
+    std::list<PlatformFrameLease> retired;
     {
-      std::lock_guard lock(output_mutex_); output_.clear(); pending_frames_ = 0;
+      std::lock_guard lock(output_mutex_);
+      output_.clear();
+      retired.swap(pending_frames_);
     }
     Bytes{}.swap(scratch_);
-    return status ? CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot retire H.264 compression", std::to_string(status))) :
+    return status ? CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot retire video compression", std::to_string(status))) :
         CodecResult<void>::Success();
   }
 private:
-  void Property(CFStringRef key, CFTypeRef value) {
-    VideoStatus(VTSessionSetProperty(session_, key, value), "VideoToolbox rejected a requested H.264 control", CodecErrorCode::Unsupported);
+  using PixelBufferOwner = std::unique_ptr<std::remove_pointer_t<CVPixelBufferRef>, decltype(&CVPixelBufferRelease)>;
+  using PlatformFrameLease = std::shared_ptr<const PlatformVideoStorage>;
+
+  // Called under output_mutex_. The caller releases the lease after unlocking.
+  bool TakePendingFrame(void* source_frame, PlatformFrameLease& completed) {
+    const auto entry = std::find_if(pending_frames_.begin(), pending_frames_.end(),
+        [source_frame](const PlatformFrameLease& frame) { return &frame == source_frame; });
+    if (entry == pending_frames_.end()) return false;
+    completed = std::move(*entry);
+    pending_frames_.erase(entry);
+    return true;
   }
-  void Integer(CFStringRef key, std::int32_t value) {
+
+  PixelBufferOwner CopyCpuInput(const VideoFrame& frame) {
+  CVPixelBufferRef pixel = nullptr;
+  const auto layout = config_.input.pixel_format == VideoPixelFormat::I420 ? VideoPixelFormat::NV12 : config_.input.pixel_format;
+  const bool full = config_.input.range == ColorRange::Full;
+  const bool ayuv = layout == VideoPixelFormat::Ayuv16;
+  const auto type = ayuv ? kCVPixelFormatType_4444AYpCbCr16 :
+      layout == VideoPixelFormat::P210 ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange :
+      layout == VideoPixelFormat::P010 ?
+      (full ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) :
+      (full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+  const auto row_bytes = std::size_t(config_.input.width) * (ayuv ? 8 : VideoComponentBytes(layout));
+  auto surface = CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  if (!surface) throw std::bad_alloc();
+  const void* keys[]{kCVPixelBufferIOSurfacePropertiesKey};
+  const void* values[]{surface};
+  auto attributes = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  if (surface) CFRelease(surface);
+  if (!attributes) throw std::bad_alloc();
+  const auto created = CVPixelBufferCreate(kCFAllocatorDefault, config_.input.width, config_.input.height, type, attributes, &pixel);
+  if (attributes) CFRelease(attributes);
+  VideoStatus(created, "Cannot allocate video input");
+  std::unique_ptr<std::remove_pointer_t<CVPixelBufferRef>, decltype(&CVPixelBufferRelease)> owner(pixel, CVPixelBufferRelease);
+  VideoStatus(CVPixelBufferLockBaseAddress(pixel, 0), "Cannot map video input");
+  CopyVideoEncoderPixels(frame, layout, scratch_);
+  bool valid = CVPixelBufferGetPlaneCount(pixel) == (ayuv ? 0 : 2);
+  if (ayuv && valid) {
+    auto* target = static_cast<std::byte*>(CVPixelBufferGetBaseAddress(pixel));
+    const auto stride = CVPixelBufferGetBytesPerRow(pixel);
+    valid = target && stride >= row_bytes;
+    if (valid) for (std::size_t y = 0; y < config_.input.height; ++y)
+      std::memcpy(target + y * stride, scratch_.data() + y * row_bytes, row_bytes);
+  }
+  for (std::size_t plane = 0; !ayuv && valid && plane < 2; ++plane) {
+    auto* target = static_cast<std::byte*>(CVPixelBufferGetBaseAddressOfPlane(pixel, plane));
+    const auto stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, plane);
+    const auto rows = plane ? VideoChromaHeight(config_.input.height, layout) : config_.input.height;
+    valid = target && stride >= row_bytes && CVPixelBufferGetHeightOfPlane(pixel, plane) >= rows;
+    if (valid) for (std::size_t y = 0; y < rows; ++y)
+      std::memcpy(target + y * stride, scratch_.data() + (plane ? row_bytes * config_.input.height : 0) +
+          y * row_bytes, row_bytes);
+  }
+  VideoStatus(CVPixelBufferUnlockBaseAddress(pixel, 0), "Cannot unmap video input");
+  if (!valid) throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, "VideoToolbox returned an unsupported input plane layout")};
+  if (config_.input.primaries != ColorPrimaries::Unknown)
+    CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey, Primaries(config_.input.primaries), kCVAttachmentMode_ShouldPropagate);
+  if (config_.input.transfer != ColorTransfer::Unknown)
+    CVBufferSetAttachment(pixel, kCVImageBufferTransferFunctionKey, Transfer(config_.input.transfer), kCVAttachmentMode_ShouldPropagate);
+  if (config_.input.matrix != ColorMatrix::Unknown)
+    CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey, Matrix(config_.input.matrix), kCVAttachmentMode_ShouldPropagate);
+    return owner;
+  }
+  void Property(CFStringRef key, CFTypeRef value) {
+    const auto status = VTSessionSetProperty(session_, key, value);
+    if (status) {
+      char name[96]{};
+      if (!CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8))
+        throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, "VideoToolbox rejected a video control", std::to_string(status))};
+      throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, std::string("VideoToolbox rejected ") + name, std::to_string(status))};
+    }
+  }
+  OSStatus SetInteger(CFStringRef key, std::int32_t value) {
     auto number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &value);
     if (!number) throw std::bad_alloc();
-    const auto status = VTSessionSetProperty(session_, key, number); CFRelease(number);
-    VideoStatus(status, "VideoToolbox rejected a numeric H.264 control", CodecErrorCode::Unsupported);
+    const auto status = VTSessionSetProperty(session_, key, number);
+    CFRelease(number);
+    return status;
   }
   static CFStringRef Primaries(ColorPrimaries value) {
     return value == ColorPrimaries::BT709 ? kCVImageBufferColorPrimaries_ITU_R_709_2 :
@@ -316,41 +402,55 @@ private:
   static CFStringRef Matrix(ColorMatrix value) {
     return value == ColorMatrix::BT709 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_601_4;
   }
-  static void Output(void* context, void*, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
+  static void Output(void* context, void* source_frame, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
     auto& self = *static_cast<MacOSVideoEncoder*>(context);
+    PlatformFrameLease completed;
     std::lock_guard lock(self.output_mutex_);
-    if (self.pending_frames_) --self.pending_frames_;
+    if (!self.TakePendingFrame(source_frame, completed)) return;
     if (self.closing_ || self.failure_) return;
     try {
       if (status || !sample || (flags & kVTEncodeInfo_FrameDropped) || CMSampleBufferGetNumSamples(sample) != 1)
         throw VideoToolboxFailure{Error(CodecErrorCode::InvalidData, "VideoToolbox returned a failed, dropped, or incomplete picture", std::to_string(status))};
       if (self.output_.size() >= VideoEncoderWindow(self.config_) + 1)
         throw VideoToolboxFailure{Error(CodecErrorCode::ResourceExhausted, "VideoToolbox exceeded reserved output slots")};
-      auto description = CMSampleBufferGetFormatDescription(sample);
-      const std::uint8_t* parameter = nullptr; std::size_t size = 0, count = 0; int length = 0;
-      VideoStatus(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description, 0, &parameter, &size, &count, &length), "Cannot read H.264 parameter sets");
-      if (!count || count > 286) throw VideoToolboxFailure{Error(CodecErrorCode::InvalidData, "Unbounded H.264 parameter set count")};
+      const auto description = CMSampleBufferGetFormatDescription(sample);
+      const bool prores = self.config_.codec == CodecId::ProRes;
+      int length = 0;
       Bytes configuration;
-      for (std::size_t i = 0; i < count; ++i) {
-        VideoStatus(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description, i, &parameter, &size, nullptr, nullptr), "Cannot read H.264 parameter set");
-        if (!parameter || !size || configuration.size() > 65532 || size > 65532 - configuration.size())
-          throw VideoToolboxFailure{Error(CodecErrorCode::ResourceExhausted, "VideoToolbox H.264 configuration exceeds 64 KiB")};
-        configuration.insert(configuration.end(), {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}});
-        const auto* first = reinterpret_cast<const std::byte*>(parameter);
-        configuration.insert(configuration.end(), first, first + size);
+      if (prores) {
+        if (!description || CMFormatDescriptionGetMediaSubType(description) != ProResCodecType(self.config_.prores_sample_entry))
+          throw VideoToolboxFailure{Error(CodecErrorCode::InvalidData, "VideoToolbox did not return the requested ProRes sample entry")};
+      } else {
+        const std::uint8_t* parameter = nullptr;
+        std::size_t size = 0, count = 0;
+        const auto read_parameters = self.config_.codec == CodecId::Hevc ?
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex : CMVideoFormatDescriptionGetH264ParameterSetAtIndex;
+        VideoStatus(read_parameters(description, 0, &parameter, &size, &count, &length), "Cannot read video parameter sets");
+        if (!count || count > 286) throw VideoToolboxFailure{Error(CodecErrorCode::InvalidData, "Unbounded video parameter set count")};
+        for (std::size_t i = 0; i < count; ++i) {
+          VideoStatus(read_parameters(description, i, &parameter, &size, nullptr, nullptr), "Cannot read video parameter set");
+          if (!parameter || !size || configuration.size() > 65532 || size > 65532 - configuration.size())
+            throw VideoToolboxFailure{Error(CodecErrorCode::ResourceExhausted, "VideoToolbox video configuration exceeds 64 KiB")};
+          configuration.insert(configuration.end(), {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}});
+          const auto* first = reinterpret_cast<const std::byte*>(parameter);
+          configuration.insert(configuration.end(), first, first + size);
+        }
       }
       auto described = ReadVideoEncodeFormat(configuration, self.config_);
       if (!described.Succeeded()) throw VideoToolboxFailure{described.Error()};
       if (self.format_ && *self.format_ != described.Value())
-        throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, "VideoToolbox H.264 configuration changed")};
+        throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, "VideoToolbox video configuration changed")};
       auto buffer = CMSampleBufferGetDataBuffer(sample);
       const auto bytes = buffer ? CMBlockBufferGetDataLength(buffer) : 0;
       if (!bytes || bytes > self.config_.max_packet_bytes)
-        throw VideoToolboxFailure{Error(CodecErrorCode::ResourceExhausted, "VideoToolbox H.264 access unit exceeds the packet bound")};
+        throw VideoToolboxFailure{Error(CodecErrorCode::ResourceExhausted, "VideoToolbox video access unit exceeds the packet bound")};
       Bytes data(bytes);
-      VideoStatus(CMBlockBufferCopyDataBytes(buffer, 0, bytes, data.data()), "Cannot copy H.264 output");
-      auto normalized = NormalizeVideoEncoderPacket(data, static_cast<unsigned>(length), self.config_.max_packet_bytes);
-      if (!normalized.Succeeded()) throw VideoToolboxFailure{normalized.Error()};
+      VideoStatus(CMBlockBufferCopyDataBytes(buffer, 0, bytes, data.data()), "Cannot copy video output");
+      if (!prores) {
+        auto normalized = NormalizeVideoEncoderPacket(data, static_cast<unsigned>(length), self.config_.max_packet_bytes, self.config_.codec);
+        if (!normalized.Succeeded()) throw VideoToolboxFailure{normalized.Error()};
+        data = std::move(normalized).Value();
+      }
       auto timestamp = [](CMTime value) -> std::optional<MediaTimestamp> {
         if (!CMTIME_IS_NUMERIC(value) || value.timescale <= 0) return std::nullopt;
         return MediaTimestamp{value.value, static_cast<std::uint32_t>(value.timescale)}.Rescale(1000000);
@@ -359,11 +459,11 @@ private:
       const auto raw_dts = CMSampleBufferGetDecodeTimeStamp(sample);
       const auto dts = timestamp(raw_dts);
       if (!pts || (CMTIME_IS_NUMERIC(raw_dts) && !dts))
-        throw VideoToolboxFailure{Error(CodecErrorCode::InvalidData, "VideoToolbox returned invalid H.264 timing")};
+        throw VideoToolboxFailure{Error(CodecErrorCode::InvalidData, "VideoToolbox returned invalid video timing")};
       if (!self.format_) {
         self.format_ = std::move(described).Value(); self.output_.push_back(*self.format_);
       }
-      self.output_.push_back(EncodedPacket{Own(std::move(normalized).Value()), *pts, dts, std::nullopt, false});
+      self.output_.push_back(EncodedPacket{Own(std::move(data)), *pts, dts, std::nullopt, false});
     } catch (const VideoToolboxFailure& failure) { self.failure_ = failure.error; }
     catch (const std::exception& error) { self.failure_ = Error(CodecErrorCode::ResourceExhausted, error.what()); }
   }
@@ -374,7 +474,9 @@ private:
   std::optional<VideoEncodeFormat> format_;
   std::optional<CodecError> failure_;
   Bytes scratch_;
-  std::size_t pending_frames_ = 0;
+  std::list<PlatformFrameLease> pending_frames_;
+  std::size_t frame_window_ = 0;
+  bool needs_progress_flush_ = false;
   bool key_requested_ = false, finished_ = false, eos_ = false, closing_ = false;
 };
 }

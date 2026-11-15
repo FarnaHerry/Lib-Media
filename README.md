@@ -1,11 +1,11 @@
 # Lib-Media
 
 Lib-Media is the media library for [HuxerUI](https://github.com/HuxerUI/HuxerUI). It brings media playback, platform
-image/video selection, saving to the system photo library, headless AAC-LC/H.264 encoding and decoding, and decoded PCM output
-into one C++ library.
+image/video selection, saving to the system photo library, headless audio/video encoding and decoding, container I/O,
+and decoded PCM output into one C++ library.
 
 Link **`HuxerUI::Media`** and use APIs in **`huxerui::media`**. Register the **`Install`** application hook
-for file/URL playback and photo-library access. Codecs and PCM output can run independently of that hook,
+for file/URL playback and photo-library access. Codecs, container I/O, and PCM output can run independently of that hook,
 a UI runtime, or a window.
 
 This downstream fork maintains application fixes on `farna/main`, including Android prefetch budgets, muted-preview audio focus, streaming cache ownership and first-frame presentation. The official baseline is tracked through `upstream/main` from `HuxerUI/Lib-Media`. Consumers should pin a validated commit and use matching C++ and Android Java revisions.
@@ -19,6 +19,7 @@ Repository: [HuxerUI/Lib-Media](https://github.com/HuxerUI/Lib-Media).
 - [Media selection and saving](#media-selection-and-saving)
 - [Media decoding](#media-decoding)
 - [Media encoding](#media-encoding)
+- [Media containers](#media-containers)
 - [PCM playback](#pcm-playback)
 - [Preview, builds, and validation](#preview-builds-and-validation)
 - [Repository layout](#repository-layout)
@@ -29,13 +30,21 @@ Repository: [HuxerUI/Lib-Media](https://github.com/HuxerUI/Lib-Media).
 | Capability | Current status | Public entry points |
 | --- | --- | --- |
 | Audio/video playback | Available on Android, iOS, macOS, Windows, Linux, and Web | `UseMediaPlayer()`, `MediaSource`, `VideoSurface()` in [`media_player.h`](include/huxerui/media_player.h) |
-| Platform image/video selection | Available on Android and iOS | `UseMediaPicker()`, `MediaPickerOptions` in [`media_library.h`](include/huxerui/media_library.h) |
+| System image/video selection | Available on Android and iOS | `UseMediaLibrary()`, `MediaLibrary::PickAsync()`, and `SystemMediaPickerOptions` in [`media_library.h`](include/huxerui/media_library.h) |
+| Browse the system photo library | Android and iOS with media read access | `MediaLibraryPicker()`, album and paged asset queries, image textures, and change notifications in [`media_library.h`](include/huxerui/media_library.h) |
 | Save images/videos to the system library | Available on Android and iOS | `UseMediaLibrary()`, `SaveImageAsync()`, `SaveVideoAsync()` in [`media_library.h`](include/huxerui/media_library.h) |
-| AAC-LC / H.264 decoding | Implemented for the first stage of [#20](https://github.com/HuxerUI/HuxerUI/issues/20); see [decoder validation](#media-decoding) | `AudioDecoder`, `VideoDecoder`, exact timestamps and CPU frames in [`media_codec.h`](include/huxerui/media_codec.h) / [`media_format.h`](include/huxerui/media_format.h) |
+| Audio and video decoding | AAC-LC, Opus, Vorbis, FLAC, MP3, H.264, HEVC, VP8, VP9 profile 0, and [8- or 10-bit SDR AV1](docs/media-codec.md#av1) where available. macOS and iOS also support [mono/stereo ALAC](docs/media-codec.md#prores-422-and-alac). | `AudioDecoder`, `VideoDecoder`, exact timestamps and decoded frames in [`media_codec.h`](include/huxerui/media_codec.h) / [`media_format.h`](include/huxerui/media_format.h) |
+| HEVC encoding and decoding | Main and Main10 adapters for all six platforms. Linux Main/Main10 CPU round trips and preview export passed under WSL. See the [HEVC matrix](docs/media-codec.md#hevc) for device and runtime coverage. | `CodecId::Hevc`, `VideoEncoder`, `VideoDecoder`, and `VideoPixelFormat::P010` |
+| ProRes encoding and decoding | macOS supports progressive 422 Proxy, LT, 422, HQ, 4444, and 4444 XQ. The MOV round trips cover P210, 16-bit packed alpha, and LPCM timing. Compatible iOS devices can decode standard 422. | `CodecId::ProRes`, `VideoPixelFormat::P210`, `VideoPixelFormat::Ayuv16` |
+| AV1 encoding | Optional desktop libaom backend for Main 8 and Main 10 SDR. Encode, fMP4 seek, and decode verified on macOS. | `CodecId::Av1`, [AV1 setup](docs/media-codec.md#av1) |
+| GPU video | SDR H.264 and HEVC Main platform frames and SDK texture input on macOS, Android, iOS, Windows, and supported Web browsers. Windows x64 passed H.264 GPU transcode and SDK texture encoding for H.264 and HEVC Main. See [GPU video](docs/gpu-video.md) for platform coverage. | `VideoStorage::Platform`, `MakeExternalTexture()`, and `MakeVideoFrame()` |
 | Decoded audio and video playback | [#102](https://github.com/HuxerUI/HuxerUI/issues/102), Android, iOS, macOS, Windows, Linux, and Web | `DecodedPlayback` in [`media_playback.h`](include/huxerui/media_playback.h) |
-| AAC-LC audio encoding | Implemented; Windows/Linux native checks and Android/Web builds validated; Apple encoder validation remains pending | `AudioEncoder`, `AudioEncodeFormat`, and `AudioEncodeSummary` in [`media_codec.h`](include/huxerui/media_codec.h) |
-| H.264 video encoding | Implemented; Windows/Linux native and Chrome C++/WASM round trips validated; Android build validated; Apple build/device validation remains pending | `VideoEncoder`, `VideoEncoderConfig`, `H264Profile`, and `VideoEncodeFormat` in [`media_codec.h`](include/huxerui/media_codec.h) |
-| Codec capability discovery | Typed AAC-LC/H.264 snapshots for the current adapter; unreported platform facts remain unknown | `QueryCapabilities()` on the four codec classes in [`media_codec.h`](include/huxerui/media_codec.h) |
+| AAC-LC audio encoding | Implemented; Windows/Linux native checks and Android/Web builds validated; macOS native tests passed; iOS validation pending | `AudioEncoder`, `AudioEncodeFormat`, and `AudioEncodeSummary` in [`media_codec.h`](include/huxerui/media_codec.h) |
+| FLAC and MP3 encoding | Optional libFLAC and libmp3lame backends. FLAC supports multichannel 16- or 24-bit PCM; MP3 supports mono/stereo MPEG-1 Layer III CBR with gapless trim. | [Build and platform coverage](docs/media-codec.md#flac-and-mp3-encoding) |
+| H.264 video encoding | Implemented; Windows/Linux native and Chrome C++/WASM round trips validated; Android build validated; macOS native tests passed; iOS validation pending | `VideoEncoder`, `VideoEncoderConfig`, `H264Profile`, and `VideoEncodeFormat` in [`media_codec.h`](include/huxerui/media_codec.h) |
+| Codec capability discovery | Typed AAC-LC and H.264 snapshots, plus per-codec audio decoder queries for Opus, FLAC, and MP3. Support and reported limits depend on the adapter. | `QueryCapabilities()` on the four codec classes and `AudioDecoder::QueryCapabilities(CodecId, ...)` in [`media_codec.h`](include/huxerui/media_codec.h) |
+| Container demuxing and muxing | MP4/M4A/fMP4, QuickTime MOV, Matroska, WebM, WAVE/RF64/Wave64, AIFF and CAF LPCM, CAF ALAC, ADTS, Ogg Opus or Vorbis, and native FLAC/MP3 with tag and cover copy | `MediaDemuxer` and `MediaMuxer` in [`media_container.h`](include/huxerui/media_container.h) |
+| Additional import and subtitles | Single-program MPEG-TS, AVC/HEVC Annex B, classic AVI, and SubRip or WebVTT cue copy with MKV | [Import and remux](docs/media-container.md#mpeg-ts-annex-b-and-avi-import), [standalone subtitles](docs/media-container.md#standalone-subtitles) |
 
 Platform selection and saving implement [#125](https://github.com/HuxerUI/HuxerUI/issues/125). Selected media is returned as
 SDK `FileReference` values, which can be retained for reading, imported to local files, or passed to `MediaSource` for
@@ -77,7 +86,7 @@ active `.exo` files yourself. This cache does not turn a partially watched item 
 Lib-Media uses C++20 and the public HuxerUI SDK. Playback and photo-library access use `ApplicationContext`,
 `AppOptions::application_hooks`, and window platform factories. System photo-library access also uses the SDK's
 shared `Result` type, callback-to-Task bridge, platform file-reference factories, and window presentation coordination
-listed in the [SDK integration guide](docs/medialibrary.md#sdk-integration).
+listed in the [SDK integration guide](docs/media-library.md#sdk-integration).
 
 Clone the library beside your application:
 
@@ -113,10 +122,12 @@ const huxerui::Application application{
 The hook registers platform integration. Put the UI components below in codegen-enabled C++ sources with the
 corresponding headers included. The [preview application](examples/preview/src/app.cpp) provides a complete integration.
 For headless decoding, include `<huxerui/media_codec.h>` and see [Media decoding](#media-decoding).
+For time-based thumbnail extraction, read frames with `VideoDecoder::TryRead()` and use
+`MakeExternalTexture(frame, options)` on selected frames. See [Timeline thumbnail extraction](docs/timeline-thumbnail-extraction.md).
 
 ### Handles and execution
 
-Obtain `UseMediaPlayer()`, `UseMediaPicker()`, and `UseMediaLibrary()` during composition. Each handle belongs to its
+Obtain handles through `UseMediaPlayer()` or `UseMediaLibrary()` during composition. Each handle belongs to its
 owning composition scope and UI thread; retaining a copy does not keep its session active after unmount. Start commands
 from UI events or committed Lifecycle work. Run asynchronous operations through a `TaskScope` on the owning UI thread.
 
@@ -204,12 +215,13 @@ and [DecodedPlayback](#pcm-playback) to play its PCM frames.
 
 ## Media selection and saving
 
-`MediaPicker` opens platform image/video selection UI. `MediaLibrary` publishes local images and videos to the system
-photo library. They can be used independently of each other and of `MediaPlayer`.
+`MediaLibrary` opens the platform image/video picker, browses the system photo library, and publishes local images
+and videos. Use `UseMediaLibrary()` to obtain the handle for these operations.
 
 ### Selecting media
 
-`PickAsync()` accepts `MediaPickerOptions` with `Images`, `Videos`, or `ImagesAndVideos` and a positive `selection_limit`.
+`PickAsync()` opens the system picker with `SystemMediaPickerOptions`, which accepts `Images`, `Videos`, or
+`ImagesAndVideos` and a positive `selection_limit`.
 Its Task yields `MediaLibraryResult<std::vector<FileReference>>`. User dismissal succeeds with an empty vector; failures
 carry `MediaLibraryError` and are never represented as empty successful selections.
 
@@ -218,16 +230,16 @@ using namespace huxerui;
 using namespace huxerui::media;
 
 [[huxerui::composable]]
-View MediaPickerPane() {
-  auto picker = UseMediaPicker();
+View SystemMediaPickerPane() {
+  auto library = UseMediaLibrary();
   auto tasks = UseTaskScope();
   auto files = UseState(std::make_shared<std::vector<FileReference>>());
   auto notice = UseState(std::string("No media selected."));
 
   return Column {
-    Button("Choose media").OnClick([picker, tasks, files, notice] {
-      tasks.Launch([picker, files, notice]() -> Task<void> {
-        auto result = co_await picker.PickAsync({MediaPickerFilter::ImagesAndVideos, 1});
+    Button("Choose media").OnClick([library, tasks, files, notice] {
+      tasks.Launch([library, files, notice]() -> Task<void> {
+        auto result = co_await library.PickAsync(SystemMediaPickerOptions{});
         if (!result.Succeeded()) {
           notice = result.Error().message;
         } else {
@@ -250,7 +262,7 @@ references do not promise access after process restart. Prefer `OpenReadAsync()`
 
 ### Selection limits and compatibility
 
-Query `CapabilitiesAsync()` on either handle when preparing controls. `MediaLibraryCapabilities::CanPick()` derives
+Query `MediaLibrary::CapabilitiesAsync()` when preparing controls. `MediaLibraryCapabilities::CanPick()` derives
 availability from a positive `max_selection_count`; zero means no platform selection is available. `can_save` is separate
 and can be true even when selection is unavailable. A capability snapshot does not grant permission or reserve UI.
 
@@ -300,15 +312,24 @@ closes it. Platform selection shares the SDK's window presentation coordination 
 Canceling a save cannot undo committed publication. Android attempts to delete an unfinished pending entry, subject to
 provider cleanup failures. Once an iOS Photos transaction is submitted, it may finish after cancellation; its staged
 source remains retained until completion. Partial selection results are released if materializing any item fails.
-See the [media library guide](docs/medialibrary.md) and [`media_library.h`](include/huxerui/media_library.h) for details.
+See the [media library guide](docs/media-library.md) and [`media_library.h`](include/huxerui/media_library.h) for details.
+
+`MediaLibraryPicker()` provides an in-app Recents and album grid with ordered selection, video playback,
+and pinch-to-zoom photo preview. Mount it in a bounded view and receive the selected `FileReference` values
+through its callbacks. Apps that provide their own UI can use the same paged queries, texture loading, and
+`MediaLibrary::OnChanged()` invalidation. See the [browsing setup](docs/media-library.md#browsing-the-library)
+for the application permission declarations.
 
 ## Media decoding
 
 `AudioDecoder` and `VideoDecoder` are move-only sessions with bounded queues. Supply complete access units from a source
-or demuxer: raw AAC-LC with AudioSpecificConfig produces mono/stereo S16 or F32 PCM, and length-prefixed H.264 with
-`avcC` produces I420 or NV12 video. Returned frames own immutable CPU storage and remain readable after reset and close.
+or demuxer. The audio decoder produces S16 or F32 PCM from AAC-LC, Opus, Vorbis, FLAC, or MP3, including
+supported 5.1 and 7.1 mappings for Opus, Vorbis, and FLAC. The video decoder
+produces CPU YUV by default from length-prefixed H.264 or HEVC. macOS, Android, iOS, and Windows can also return
+[retained platform images](docs/gpu-video.md) for SDR video. Returned frames remain valid after reset and close.
 
-- `QueryCapabilities(completion)` discovers candidates and known limits; see [capability queries](docs/mediacodec.md#capability-queries).
+- `QueryCapabilities(completion)` discovers candidates and known limits; see [capability queries](docs/media-codec.md#capability-queries).
+  The audio decoder also accepts `QueryCapabilities(codec, completion)`.
   `Probe(config, completion)` checks a complete configuration by opening and releasing a temporary decoder.
   `Create()` starts a session asynchronously.
 - `TrySubmit()` copies an accepted packet. On `WouldBlock`, keep the packet and retry when the session can accept input.
@@ -318,32 +339,41 @@ or demuxer: raw AAC-LC with AudioSpecificConfig produces mono/stereo S16 or F32 
   after admitted wakeups return. On desktop and mobile platforms, it also follows worker exit.
 
 Each desktop or mobile session and probe has its own worker. Web sessions run on the event loop that created them. Linux uses
-GStreamer 1.24+ with installed AAC/H.264 parser and decoder plugins.
+GStreamer 1.24+ with the installed parser and decoder plugins for the requested codec.
 
 AAC/H.264 fixture decoding passed on an Android 12 device, an iOS simulator, Apple Silicon macOS, Windows 11,
 Ubuntu 24.04 under WSL, and Chrome through the C++/WASM API. Windows and Linux also check the longer synchronization
-fixtures with tight output pools. Physical iOS decoding remains unvalidated. See the [decoding guide](docs/mediacodec.md) for examples, queue limits,
+fixtures with tight output pools. Physical iOS decoding remains unvalidated. See the [decoding guide](docs/media-codec.md) for examples, queue limits,
 platform requirements, and validation instructions.
+
+Windows and Linux also pass Opus, FLAC, and MP3 packet decoding and PCM preview checks. See the
+[six-platform audio decoder matrix](docs/media-codec.md#opus-flac-and-mp3) for adapters and validation results.
 
 ## Media encoding
 
-`AudioEncoder` accepts contiguous interleaved S16 mono/stereo PCM at 44.1 or 48 kHz and emits raw AAC-LC packets,
-AudioSpecificConfig, and a final sample summary. `VideoEncoder` accepts CPU I420/NV12 pictures and emits H.264
-access units with four-byte NAL lengths and a separate `avcC` description. Neither encoder writes a container.
+`AudioEncoder` accepts contiguous interleaved PCM and returns complete packets, a stream description, and a final
+sample summary. AAC-LC is the default. Use `AudioEncoderConfig::codec` to select optional
+[FLAC or MP3 encoding](docs/media-codec.md#flac-and-mp3-encoding). `VideoEncoder` emits H.264 or HEVC access units with four-byte NAL
+lengths and a separate `avcC` or `hvcC` description. It takes I420/NV12 for H.264 and HEVC Main, and P010 for
+HEVC Main10. On macOS, ProRes takes CPU P210 for 422 or Ayuv16 for 4444 and emits one complete frame per
+packet. The optional desktop AV1 backend emits Main 8 or Main 10 temporal units and a separate configuration
+record. [ProRes](docs/media-codec.md#prores-422-and-alac) · [AV1](docs/media-codec.md#av1)
+macOS, Android, iOS, and Windows can encode [platform SDR frames](docs/gpu-video.md) with compatible
+codecs. Encoded packets can be written through `MediaMuxer`.
 
-Video supports Baseline, Main, and High profiles, independently of its B-picture policy: `max_b_frames = 0` forbids B
+H.264 supports Baseline, Main, and High profiles independently of its B-picture policy: `max_b_frames = 0` forbids B
 pictures, a positive value requests an upper bound, and `std::nullopt` allows platform selection. Defaults are High
 with zero B pictures. Unsupported controls return an error; Web Main/High requires `std::nullopt` because WebCodecs
 cannot enforce a numeric bound. Use `RequestKeyFrame()` to request a later IDR without promising an exact frame.
 
 Submit strictly increasing video PTS and drain output in decode order. With B pictures, output PTS can move backward;
 the encoder restores the corresponding input PTS and duration. DTS is present only when reliable platform timing is
-available. Accepted input is copied, and returned packet slices keep output credit across reset and close.
-Continue draining while submitting to avoid filling either bounded queue.
+available. Accepted CPU input is copied and platform images are retained. Returned packet slices keep output credit
+across reset and close. Continue draining while submitting to avoid filling either bounded queue.
 
 Linux H.264 encoding requires the installed `x264enc` and `h264parse` plugins. Android video encoding requires API 28+;
 Main/High numeric B-picture bounds require API 29+. Apple supports zero or automatic B pictures and has independent
-iOS/macOS implementations. See the [encoding guide](docs/mediacodec.md#h264-video-encoding) for the platform matrix,
+iOS/macOS implementations. See the [encoding guide](docs/media-codec.md#h264-video-encoding) for the platform matrix,
 queue limits, timing contract, and a bounded producer/consumer example.
 
 All four codec classes expose asynchronous `QueryCapabilities(completion)`. The typed value snapshots separate
@@ -351,6 +381,17 @@ library limits from platform-reported limits, describe independent H.264 B-pictu
 `CodecSupport::Unknown` for facts the platform cannot establish. Use discovery to prepare choices, `Probe()` to
 check their complete combination, and `Create()` to allocate a session. Discovery does not require a Runtime,
 window, or `Install()`, and does not reserve resources or select a different backend.
+
+## Media containers
+
+`MediaDemuxer` reads tracks and packets from SDK streams. Each track holds its sample descriptions.
+`TrackDecodeStart` identifies the configuration and any audible start before the corresponding packets.
+Packet timestamps use the media clock. `MapToPresentation()` applies track edits to decoded intervals.
+`MediaMuxer` writes packets and finalizes the output through `Finish()`. Both sessions are synchronous. Use the [container guide](docs/media-container.md)
+for format mappings, seek behavior, output requirements, and packet ownership. Audio-only MP4 is saved as
+`.m4a` and supports AAC-LC or ALAC packets, supported text tags, front-cover artwork, and exact presentation trim.
+All six platforms read and write packed mono/stereo LPCM in AIFF and CAF and copy ALAC packets between CAF and M4A.
+[AIFF and CAF mappings](docs/media-container.md#aiff-and-caf)
 
 ## PCM playback
 
@@ -431,26 +472,42 @@ The [preview](examples/preview) exercises the library through four tabs.
 | --- | --- |
 | Video | Local/reference/URL sources, playback controls, progress, seeking, volume, looping, and video fitting |
 | Music | Audio playback using the same player API without a video surface |
-| Library | Platform image/video/mixed selection, capability-aware multi-select, retained references, and publication |
-| Frames | Video-only and synchronized decoded playback, plus a generated H.264 encoding/decoding round trip |
+| Library | System selection, an in-app album picker with photo/video preview, retained references, and publication |
+| Frames | Open, preview, and seek decoded video or audio, then copy and save compatible files |
 
-The Library tab disables multi-select when the maximum is below two; otherwise it requests up to three items within
-the platform limit. “Save first selection” imports and publishes a retained reference. “Save image” and “Save video” use
+The Library tab offers up to three selections. The system path honors its platform limit, and the in-app picker uses
+the configured limit. “Save first selection” imports and publishes a retained reference. “Save image” and “Save video” use
 FilePicker explicitly to obtain a source. Switching tabs unmounts the previous session and cancels its pending work.
 
-“Play video” and “Play A/V sync” share a four-second clip. Video-only playback uses its H.264 track. Synchronized
-playback pairs its flashes with AAC tone bursts and uses the PCM device position as the video clock. Both modes
-support pause and resume and publish to one `ExternalTexture` per run. The result reports published and dropped
-frames, maximum video lag at texture publication, and any fallback for unknown color metadata. Switching tabs
-retires the session and its decoders.
+The Frames tab uses `MediaDemuxer` and `DecodedPlayback` to preview and seek MP4, MOV, WebM, and MKV files
+with supported codecs. It switches decoders at sample-description boundaries and applies track edits to decoded
+pictures and PCM. The bundled H.264/AAC sample has reordered pictures, uneven frame intervals, and AAC priming.
+VP8/VP9 with Opus can use a bounded seek index when Cues are absent. The preview accepts length-prefixed MKV
+HEVC with a separate codec configuration and supported SDR AV1 in WebM, MKV, MP4, and fMP4.
+On macOS, **CPU video** previews progressive SDR ProRes 422 and 4444 family MOV with synchronized mono or
+stereo LPCM. Compatible iOS devices preview standard 422. **Open from Photos** on iOS retains the selected video.
+[Container seek](docs/media-container.md#read-and-seek)
 
-“Encode H.264” streams 90 generated 320×180 NV12 pictures through `VideoEncoder`, `VideoDecoder`, and video-only
-`DecodedPlayback` into one texture. It uses High with automatic B pictures, bounded pending input/output, and no
-packet archive. Pause/resume controls presentation; the result separates encoded pictures from playback drops.
+Switch **CPU video** to **GPU video** for supported SDR platform frames. Android can preview directly to
+`SurfaceStreamTexture`. See the [frame storage contract and GPU performance comparison](docs/gpu-video.md).
 
-The [texture contract test](tests/frame_texture_contract.cpp) checks cropped, padded NV12 and I420 color bars and
-successive publications to one texture. The [native decoder test](tests/codec_native.cpp) checks the 24-frame
-H.264 fixture's exact presentation timestamps and durations.
+**Open audio** plays supported mono/stereo AIFF/CAF/Wave64 LPCM, Ogg Opus and Vorbis, WebM/MKA, FLAC, MP3, and AAC M4A sources.
+On macOS and iOS it also previews and seeks mono/stereo ALAC in M4A and CAF. **Copy Audio** keeps compatible AIFF,
+CAF, WAVE-family, and Vorbis audio in its source container, and retains supported packets, tags, and artwork for FLAC,
+MP3, and AAC/ALAC M4A.
+**Copy Movie** keeps compatible MP4, MOV, WebM, or MKV access units, sample descriptions, timing, and supported metadata.
+The copy is reopened before the save action becomes available. EBML copies reuse the source Segment tick. Browser input is staged in
+memory and limited to 128 MiB. MKV copies retain supported subtitle tracks, chapters, tags, and attachments.
+
+The [preview integration test](tests/container_preview.cpp) covers repeated seeks, presentation edits,
+configuration changes, packet-by-packet copy checks, encoded MP4 readback, and WAV sample counts including authored silence.
+The test target also exports ProRes 422 + LPCM MOV through P210 and verifies the result with AVFoundation on macOS.
+The AIFF/CAF cases check PCM sample counts and seek, plus original ALAC packets, short tails, and audible trim in both
+CAF/M4A copy directions. Core Audio and AVFoundation independently read back the audio on macOS.
+The multichannel cases decode 5.1 and 7.1 FLAC, preserve speaker positions in PCM export, and verify every channel
+after seeks and WAVE-family, AIFF, and CAF round trips.
+Encoding and WAV export are built into the test target. Hardware cases use
+`Probe()` for the concrete configuration. The [roadmap](docs/media-roadmap.md) tracks remaining device acceptance.
 
 ### Build and run
 
@@ -473,7 +530,7 @@ huxerui run android --device <device-id> --profile debug --java-home /path/to/jd
 ```
 
 Platform shells follow `huxerui platform add` conventions. Android uses the JDK required by its Gradle project. Apple
-adapters compile into the CMake library; the iOS Swift package declares the frameworks required by the final app link.
+adapters compile into the CMake library. The Swift package at `platform/ios/Media/` declares the frameworks required by the final iOS app link.
 
 ### Automated and device checks
 
@@ -489,7 +546,7 @@ Tests cover playback state transitions, coalesced seeking/progress, looping, sta
 ownership, and media-library result validation, cancellation, late replies, and session retirement. When Node and the
 SDK Web registry are available, CTest also exercises the Web adapter with simulated media elements. Codec tests use
 generated AAC/H.264 fixtures and cover queue backpressure, session worker isolation, cleanup ordering, and late WebCodecs
-callbacks. See the [codec validation instructions](docs/mediacodec.md#validation) for standalone and browser runs.
+callbacks. See the [codec validation instructions](docs/media-codec.md#validation) for standalone and browser runs.
 
 Windows adds WASAPI underrun/clock tests at 48 kHz stereo and 44.1 kHz mono, decoded PCM/video/A/V tests, texture
 publication tests, platform muted audio smoke tests, and video geometry tests. To check frame transfer and presentation against
@@ -497,10 +554,11 @@ a real source, run `build/tests/tests/media_windows_video.exe /path/to/video.mp4
 It uses an off-screen window, resizes the surface, and waits for natural completion without modifying the source.
 
 Linux Release tests passed on Ubuntu 24.04 under WSL with GStreamer 1.24.2, libpulse 16.1, and WSLg's PulseAudio server.
-They cover platform AAC/AVC decoding, PCM/AAC playback, video/A/V scheduling, texture publication, 48 kHz stereo and
-44.1 kHz mono cork/drain boundaries, and missing-server cleanup. The full Linux preview also builds with the installed
-SDK. Physical Linux output routes, PipeWire's PulseAudio service, and measured display/audio synchronization remain
-device acceptance work.
+They cover CPU HEVC Main/Main10 and H.264 round trips, AAC/Opus/FLAC/MP3 decoding, PCM playback, and texture
+publication. The standalone preview built with a HuxerUI SDK providing random-access streams. With `HuxerUI::testing`
+available, CTest adds `media_container_preview` on Windows and Linux to exercise repeated seeks, MP4/MOV export and
+readback, audio packet copy, and WAV sample counts. Physical Linux output routes, PipeWire's PulseAudio service, and
+measured display/audio synchronization remain device acceptance work.
 
 Device acceptance should cover local/reference/HTTPS playback, seek/end/loop, source replacement, fitting, and platform
 interruptions; image/video/mixed selection, platform count limits, dismissal, and reading retained references; and
@@ -519,20 +577,25 @@ private state, validation, and backend contracts. Shared worker execution lives 
 | [`src/player/`](src/player) | `media_player.h` implementation, player state, platform backend contract, channel transport, and video geometry |
 | [`src/library/`](src/library) | `media_library.h` implementation, request state, platform transport contract, and payload validation |
 | [`src/codec/`](src/codec) | `media_codec.h` implementations, capability discovery, shared AAC/AVC initialization utilities, and separate decoder/encoder internals |
+| [`src/container/`](src/container) | `media_container.h` implementations, SDK stream I/O, and format-specific readers and writers |
 | [`src/decoded_playback/`](src/decoded_playback) | `media_playback.h` implementation, audio session, device contract, and video scheduling |
 | [`src/execution/`](src/execution) | Desktop and mobile session workers, post-exit cleanup dispatch, and Web event-loop scheduling |
 | [`platform/`](platform) | Platform adapters and platform package integration |
 | [`examples/preview/`](examples/preview) | Consumer application for playback and photo-library access |
 | [`tests/`](tests) | Shared contracts, codec fixtures, and platform checks |
-| [`docs/medialibrary.md`](docs/medialibrary.md) | Photo-library integration and lifecycle details |
-| [`docs/mediacodec.md`](docs/mediacodec.md) | Codec usage, ownership, platform limits, and validation |
+| [`docs/media-library.md`](docs/media-library.md) | Photo-library integration and lifecycle details |
+| [`docs/media-codec.md`](docs/media-codec.md) | Codec usage, ownership, platform limits, and validation |
+| [`docs/media-container.md`](docs/media-container.md) | Container mappings, I/O requirements, and packet contracts |
 | [`docs/codec-design.md`](docs/codec-design.md) | Shared lifecycle design and remaining playback/encoding milestones |
 
 ## Roadmap
 
+The [Lib-Media roadmap](docs/media-roadmap.md) tracks remaining work across playback, codecs, containers, and the
+system media library, with the next integration milestones and acceptance checks.
+
 The [codec and decoded-playback design](docs/codec-design.md) records the shared formats, ownership rules, six-platform
 lifecycle contract, and delivery order. The AAC/AVC decoding milestone is now implemented, with remaining platform
-validation called out in the [decoding guide](docs/mediacodec.md).
+validation called out in the [decoding guide](docs/media-codec.md).
 
 The next stages of decoded playback ([#102](https://github.com/HuxerUI/HuxerUI/issues/102)) expand device and
 synchronization measurements. AAC-LC audio encoding and H.264 video encoding have initial implementations; remaining

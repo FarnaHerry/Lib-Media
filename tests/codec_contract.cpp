@@ -1,6 +1,10 @@
 #include "codec/decoder/session.h"
 #include "codec/decoder/copy.h"
 
+#ifdef _WIN32
+#include "media_codec_transform_windows.h"
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -28,6 +32,34 @@ using namespace huxerui::media::detail;
 using State = DecoderState<AudioDecodeOutput>;
 namespace {
 void Check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+#ifdef _WIN32
+void WindowsVideoColor() {
+  Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)), "Could not initialize COM");
+  struct Uninitialize { ~Uninitialize() { CoUninitialize(); } } uninitialize;
+  Check(SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE)), "Could not initialize Media Foundation");
+  struct Shutdown { ~Shutdown() { MFShutdown(); } } shutdown;
+  Microsoft::WRL::ComPtr<IMFMediaType> type;
+  Check(SUCCEEDED(MFCreateMediaType(&type)), "Could not create a Media Foundation output type");
+  VideoFormat format;
+  format.pixel_format = VideoPixelFormat::P010;
+  ReadMediaFoundationVideoColor(type.Get(), format);
+  Check(format.primaries == ColorPrimaries::Unknown && format.transfer == ColorTransfer::Unknown &&
+        format.matrix == ColorMatrix::Unknown && format.range == ColorRange::Unknown, "Missing MF color attributes were inferred");
+  Check(SUCCEEDED(type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020)) &&
+        SUCCEEDED(type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235)), "Could not set MF HDR color attributes");
+  for (const auto transfer : {MFVideoTransFunc_2084, MFVideoTransFunc_HLG}) {
+    const auto pq = transfer == MFVideoTransFunc_2084;
+    Check(SUCCEEDED(type->SetUINT32(MF_MT_TRANSFER_FUNCTION, transfer)) &&
+          SUCCEEDED(type->SetUINT32(MF_MT_YUV_MATRIX, pq ? MFVideoTransferMatrix_BT2020_10 : MFVideoTransferMatrix_BT2020_12)),
+          "Could not set MF HDR transfer and matrix");
+    ReadMediaFoundationVideoColor(type.Get(), format);
+    Check(format.primaries == ColorPrimaries::BT2020 && format.matrix == ColorMatrix::BT2020 &&
+          format.transfer == (pq ? ColorTransfer::PQ : ColorTransfer::HLG) &&
+          format.range == ColorRange::Limited && format.pixel_format == VideoPixelFormat::P010,
+          "Media Foundation HDR output lost color signaling");
+  }
+}
+#endif
 template<class Predicate> void Eventually(Predicate predicate, const char* message) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (std::chrono::steady_clock::now() < deadline) {
@@ -389,15 +421,53 @@ void Values() {
   Check(frame.Validate(), "Odd-sized NV12 rejected");
   frame.planes[1].row_stride = std::numeric_limits<std::size_t>::max();
   Check(!frame.Validate(), "Plane address overflow accepted");
+  format.pixel_format = VideoPixelFormat::P210;
+  VideoFrame p210{format, {}, {}, {{Own(Bytes(18)), 6, 2}, {Own(Bytes(24)), 8, 4}}};
+  Check(p210.Validate(), "Odd-sized P210 with full-height chroma rejected");
+  p210.planes[1].data = p210.planes[1].data.Slice(0, 16);
+  Check(!p210.Validate(), "P210 accepted a half-height chroma plane");
   AudioFrame audio{Config().output, {}, 1024, {Own(Bytes(8191))}};
   Check(!audio.Validate(), "Truncated PCM accepted");
   auto malformed = ParseAvc(Bytes{std::byte{1}});
   Check(!malformed.Succeeded(), "Malformed avcC accepted");
 }
+
+void VpxPackets() {
+  const auto validate = [](CodecId codec, Bytes bytes, bool needs_key = false, bool key = false) {
+    const EncodedPacket packet{Own(std::move(bytes)), {0, 1}, {}, {}, key};
+    return ValidatePacket(packet, VideoDecoderConfig{.codec = codec}, needs_key);
+  };
+  const Bytes vp8_key{std::byte{0x10}, {}, {}, std::byte{0x9d}, std::byte{1}, std::byte{0x2a},
+                     std::byte{64}, {}, std::byte{48}, {}};
+  Check(validate(CodecId::Vp8, vp8_key, true, true).Value() &&
+        !validate(CodecId::Vp8, vp8_key, true).Succeeded(), "VP8 startup did not require a marked key frame");
+  Check(!validate(CodecId::Vp8, {std::byte{1}, {}, {}}).Value() &&
+        !validate(CodecId::Vp8, {std::byte{1}, {}, {}}, true, true).Succeeded(),
+        "VP8 reference-only frames requested output or were accepted as a key frame");
+  const Bytes vp9_key{std::byte{0x82}, std::byte{0x49}, std::byte{0x83}, std::byte{0x42}};
+  Check(validate(CodecId::Vp9, vp9_key, true, true).Value() &&
+        !validate(CodecId::Vp9, vp9_key, true).Succeeded(), "VP9 startup did not require a marked key frame");
+  Check(!validate(CodecId::Vp9, {std::byte{0x84}}).Value() &&
+        validate(CodecId::Vp9, {std::byte{0x88}}).Value(),
+        "VP9 reference-only and show-existing frames reported the wrong output count");
+  const auto marker = std::byte{0xc1};
+  Bytes superframe{std::byte{0x84}, std::byte{0x86}, marker, std::byte{1}, std::byte{1}, marker};
+  Check(validate(CodecId::Vp9, superframe).Value(), "VP9 superframe lost its visible frame");
+  superframe[0] = std::byte{0x86};
+  Check(!validate(CodecId::Vp9, superframe).Succeeded(), "VP9 superframe accepted two visible frames");
+  superframe[4] = std::byte{4};
+  Check(!validate(CodecId::Vp9, superframe).Succeeded(), "VP9 superframe accepted an out-of-range index");
+  const Bytes features{std::byte{1}, std::byte{1}, {}, std::byte{2}, std::byte{1}, std::byte{31}};
+  Check(Vp9Level(features).Value() == 31 && !Vp9Level(std::span(features).first(5)).Succeeded(),
+        "VP9 codec feature validation lost the level or accepted truncation");
+}
 } // namespace
 int main() {
   try {
-    Values(); AllocationFailureReturnsCredit(); PlatformTimestampRounding();
+#ifdef _WIN32
+    WindowsVideoColor();
+#endif
+    Values(); VpxPackets(); AllocationFailureReturnsCredit(); PlatformTimestampRounding();
 #ifndef __EMSCRIPTEN__
     IndependentWorkerCleanup();
 #endif

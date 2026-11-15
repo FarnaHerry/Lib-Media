@@ -1,13 +1,26 @@
 # Media codecs
 
-`<huxerui/media_format.h>` and `<huxerui/media_codec.h>` provide the first implementation stage of
+`<huxerui/media_format.h>` and `<huxerui/media_codec.h>` provide the headless codec primitives for
 [codec issue #20](https://github.com/HuxerUI/HuxerUI/issues/20). Link `HuxerUI::Media` with the installed public SDK.
 No `Install()`, View, Runtime, window, or application Task is needed. Existing MediaPlayer and photo-library APIs are unchanged.
 
-This guide covers raw AAC-LC access units decoded to CPU PCM and length-prefixed AVC access units decoded to CPU YUV.
-The same header provides `AudioEncoder` for raw AAC-LC and `VideoEncoder` for H.264. Codec sessions do not
+This guide covers AAC-LC, Opus, Vorbis, FLAC, and MP3 decoded to CPU PCM, and AVC, HEVC, VP8, VP9, and AV1 decoded to video frames.
+macOS supports progressive ProRes 422 and 4444. Compatible iOS devices support standard ProRes 422. Both platforms support mono or stereo ALAC.
+The same header provides `AudioEncoder` for AAC-LC, optional FLAC and MP3, and `VideoEncoder` for H.264, HEVC,
+optional AV1, and macOS ProRes. Codec sessions do not
 demux MP4, load URLs/files, play PCM, or publish textures. A source/demuxer owns packet extraction;
 [decoded-input playback #102](https://github.com/HuxerUI/HuxerUI/issues/102) is an independent consumer.
+
+`VideoDecoderConfig::codec` and `AudioDecoderConfig::codec` use `CodecId` from `<huxerui/media_format.h>`.
+They default to H.264 and AAC respectively. When reading from a container, use the codec and initialization
+data from the `MediaSampleDescription` selected by `TrackDecodeStart`. Audio also uses the sample rate and
+channel layout. [Container read and seek](media-container.md#read-and-seek)
+
+For HEVC decoding, set `VideoDecoderConfig::codec` to `CodecId::Hevc` and supply an `hvcC` record with complete
+out-of-band VPS, SPS, and PPS for a single-layer stream. Request NV12 or I420 for Main and P010 for Main10.
+The first packet after opening or resetting must be a key-marked IDR. P010 stores ten-bit samples in the upper
+bits of little-endian 16-bit words. The SDR example converts BT.601/BT.709 frames and applies container rotation.
+See the [HEVC matrix](#hevc) for backend and CPU layout availability.
 
 ## Implementation layout
 
@@ -33,8 +46,10 @@ than decoder internals. iOS and macOS keep independent platform implementations.
 ## Capability queries
 
 `AudioDecoder`, `VideoDecoder`, `AudioEncoder`, and `VideoEncoder` each provide a static asynchronous
-`QueryCapabilities(completion)` and a corresponding typed snapshot. Discovery covers the current AAC-LC/H.264
-adapter, without an application-wide codec registry, backend-selection policy, or active session.
+`QueryCapabilities(completion)` and a corresponding typed snapshot. The audio decoder also accepts
+`QueryCapabilities(codec, completion)`. AAC uses its existing discovery path. Opus, FLAC, and MP3 use one
+48 kHz stereo reference configuration to establish positive evidence. A rejected reference leaves codec availability
+and untested choices unknown. Use `Probe()` to check the actual configuration.
 
 ```cpp
 VideoEncoder::QueryCapabilities([](CodecResult<VideoEncoderCapabilities> result) {
@@ -74,7 +89,7 @@ checked during processing. Snapshots own their candidate vectors and can outlive
 | --- | --- |
 | Windows | The same synchronous system MFT CLSIDs used by sessions; advertised media types, ICodecAPI values/defaults and parameter ranges. Missing metadata remains unknown; no third-party or asynchronous MFT enumeration. |
 | Linux | Required installed pipeline elements, the decoder selected by the existing factory-rank/filter rule, or the exact avenc_aac/x264enc encoder; static pad caps and property ranges. No GTK initialization or plugin installation. |
-| Android | The component chosen by NDK MediaCodec; API 36 metadata is loaded dynamically when available. Older systems retain unknown detailed limits; the library minimum remains API 23 and video encoding still requires API 28. No Activity or JNI requirement. |
+| Android | The component chosen by NDK MediaCodec; API 36 metadata is loaded dynamically when available. Older systems retain unknown detailed limits; the library minimum remains API 23 and video encoding still requires API 28. A Baseline session can retry the system software encoder if the first component rejects configuration. No Activity or JNI requirement. |
 | iOS | AudioToolbox format lists/encode ranges, VideoToolbox encoder discovery, hardware decoder discovery, and positive encoder profile/control checks using small reference sessions. Software-only decoder availability and unreported limits remain unknown. |
 | macOS | An independent platform implementation using AudioToolbox/VideoToolbox discovery with the same conservative evidence rules. |
 | Web | Four AAC or three H.264 reference configuration checks on the owning event loop. Failed/rejected reference checks remain unknown; missing required APIs are unsupported. Global numeric limits and hardware use are unknown. |
@@ -85,7 +100,7 @@ existing adapter restrictions. Platform compilation and runtime validation are r
 
 ## Decoder platform status
 
-| Platform | Adapter | Validation in this change |
+| Platform | AAC/H.264 adapters | AAC/H.264 validation |
 | --- | --- | --- |
 | Android API 23+ | NDK MediaCodec, no Activity/JNI requirement; standard CPU I420/NV12 buffers | AAC/AVC fixtures ran on a Huawei Android 12 device; full preview builds for arm64/x86_64 |
 | macOS | AudioConverter for AAC and VideoToolbox with CoreMedia for H.264 | Headless AAC/AVC fixture tests on Apple Silicon and a full preview build |
@@ -94,26 +109,182 @@ existing adapter restrictions. Platform compilation and runtime validation are r
 | Linux | GStreamer appsrc/parser/installed decoder/converter/appsink pipeline | Headless installed-SDK tests on Ubuntu 24.04 under WSL with GStreamer 1.24.2, including the longer AAC/AVC synchronization fixtures and appsrc backpressure |
 | Web | WebCodecs on the owning JS event loop | Full WASM build and real Chrome C++ decoder/bridge fixture tests; simulated late probe/copy/flush retirement tests |
 
+### VP8 and VP9
+
+Submit complete VP8 frames or VP9 profile 0 frames or superframes from WebM or Matroska. VP8 leaves
+`initialization_data` empty. VP9 accepts the optional codec feature metadata from the sample description.
+Creation and reset require a key-marked packet beginning with a key frame. Reference-only packets update the
+decoder without reserving an output frame. On Web, queued decode requests hold their input item and byte credits
+until WebCodecs dequeues them, including requests that produce no picture. Each VP9 superframe can present up to one picture.
+[VP9 codec feature metadata](https://www.webmproject.org/docs/container/#vp9-codec-feature-metadata-codecprivate)
+
+Use NV12 or I420 for eight-bit CPU output. Probe the concrete codec, coded dimensions, and storage with
+`VideoDecoder::Probe()`. WebCodecs requests a level that covers the coded dimensions and any declared VP9
+level. The browser and the installed decoder determine which configurations can run.
+[VP8 WebCodecs registration](https://www.w3.org/TR/webcodecs-vp8-codec-registration/) ·
+[VP9 WebCodecs registration](https://www.w3.org/TR/webcodecs-vp9-codec-registration/)
+
+| Platform | VP8 | VP9 profile 0 | Validation |
+| --- | --- | --- | --- |
+| Android | MediaCodec VP8 | MediaCodec VP9 | Android 12 hardware passed CPU decode, exact PTS after reset, synchronized preview, repeated seeks, and WebM/MKV packet-copy readback. |
+| macOS | Unsupported | VideoToolbox hardware, CPU output | Apple Silicon passed CPU decode, reset, and VP9/Opus preview and seek without Cues at 320×240. VideoToolbox rejected the 64×48 fixture on the same host. |
+| iOS | Unsupported | VideoToolbox hardware, CPU output | Simulator build and packet copy passed. Its VP9 probe reported unavailable. Physical-device decoding awaits validation. |
+| Windows | Synchronous Media Foundation VP80 transform | Synchronous Media Foundation VP90 transform | Decoder and test sources cross-compiled for x64 and ARM64. Runtime validation requires an installed decoder that negotiates NV12 output. |
+| Linux | Installed GStreamer VP8 decoder | Installed GStreamer VP9 decoder | CPU output through `videoconvert`. Linux runtime validation pending. |
+| Web | WebCodecs `vp8` | WebCodecs `vp09` | Chrome WASM preview, repeated seeks, WebM/MKV packet-copy readback, and stalled reference packet backpressure. |
+
+Android and Web can also request platform frame storage for compatible decoder configurations.
+Matroska/WebM packet copy and seek use the shared C++ container implementation on all six platforms.
+[Container format mappings](media-container.md#supported-combinations)
+
+### AV1
+
+Set `VideoDecoderConfig::codec` to `CodecId::Av1`. Pass the AV1 configuration record from the sample description
+and submit one low-overhead temporal unit per packet. A marked key packet carries its sequence header before a
+displayed key frame. Sequence headers may repeat within the temporal unit. Each temporal unit can present at most
+one picture. Hidden frames update decoder references.
+The decoder supports one spatial layer and SDR Main 4:2:0. Use CPU NV12 or I420 for eight-bit streams
+and P010 for ten-bit streams. Depth support depends on the decoder.
+Use `Probe()` with the actual configuration.
+
+| Platform | Decoder |
+| --- | --- |
+| Android | MediaCodec `video/av01` with the configuration record as codec-specific data |
+| iOS and macOS | Independent VideoToolbox adapters with `av1C` and hardware capability checks |
+| Windows | Installed synchronous Media Foundation transform for `AV01` |
+| Linux | GStreamer `av1parse` and an installed compatible decoder |
+| Web | WebCodecs `av01` with the record's level and tier and in-band sequence headers |
+
+On macOS, Windows, and Linux, configure `-DHUXERUI_MEDIA_ENABLE_AOM=ON` with a target-compatible libaom
+installation to enable CPU AV1 encoding and decoding. Use I420 or NV12 for Main 8 and P010 for Main 10.
+The encoder emits one low-overhead temporal unit per picture, with no reordering and a separate AV1
+configuration record. The macOS regression checks both depths through fMP4 muxing, seeking, and decoding.
+The Chrome WASM preview regression covers eight-bit WebM, MKV, and regular MP4.
+[AV1 in MP4](https://aomediacodec.github.io/av1-isobmff/) · [WebCodecs AV1 registration](https://www.w3.org/TR/webcodecs-av1-codec-registration/)
+
+### ProRes 422 and ALAC
+
+On macOS, set `VideoDecoderConfig::codec` to `CodecId::ProRes` for a progressive 422 Proxy (`apco`), LT (`apcs`),
+422 (`apcn`), HQ (`apch`), 4444 (`ap4h`), or 4444 XQ (`ap4x`) track. Pass the MOV sample entry as
+`prores_sample_entry`. An empty entry selects standard 422. On compatible iOS devices, use standard 422. Supply the
+exact coded width and height and leave initialization data empty. Submit one complete, independently decodable frame
+per packet and mark the first packet after creation or reset. CPU output supports I420 or NV12 at eight bits and
+P010 at ten bits, all with 4:2:0 chroma. Frames uses P010 for SDR preview and clocks playback against the MOV's
+packed mono or stereo LPCM, applying presentation edits.
+[ProRes bitstream specification](https://pub.smpte.org/pub/rdd36/rdd36-2022.pdf) · [VideoToolbox codec type](https://developer.apple.com/documentation/coremedia/kcmvideocodectype_appleprores422)
+
+For ten-bit 4:2:2 frame transfer on macOS, request `VideoPixelFormat::P210` from the decoder. P210 uses a Y plane and
+interleaved U/V pairs with the ten-bit values in the high bits of little-endian 16-bit words. Both planes have the
+full coded height. Use the frame's strides to address rows. At even coded dimensions each tightly packed plane
+takes two bytes per luma pixel. Size the decoder's output reservation for that geometry.
+[Core Video ten-bit 4:2:2 layout](https://developer.apple.com/documentation/corevideo/kcvpixelformattype_422ypcbcr10biplanarvideorange)
+
+For 4444 frame transfer, request `VideoPixelFormat::Ayuv16`. Each packed pixel has four little-endian 16-bit
+words in A, Y, U, V order. Alpha uses the full range and YUV uses video range. A source without alpha decodes
+with fully opaque alpha. The Frames example uses P010 for SDR display.
+
+On macOS, set `VideoEncoderConfig::codec = CodecId::ProRes` and supply the desired MOV sample entry.
+Use CPU P210 for 422 profiles and CPU Ayuv16 for 4444 profiles. Supply even dimensions, a full visible
+rectangle, square pixels, and video-range samples. The 4444 path uses VideoToolbox software encoding to
+preserve packed 16-bit alpha. Each packet is an independent picture with matching PTS and DTS and an empty
+initialization record. Pass `VideoEncodeFormat::sample_entry` and `PacketFraming::CodecPacket` to the MOV
+writer. Size `max_packet_bytes` for the largest picture and leave room for at least two packet reservations.
+[MOV encoding](media-container.md#sample-descriptions) · [Apple ProRes](https://www.apple.com/final-cut-pro/docs/Apple_ProRes.pdf)
+
+Set `AudioDecoderConfig::codec` to `CodecId::Alac` and pass the sample description's 24-byte `ALACSpecificConfig`.
+Choose S16 or F32 PCM with the source sample rate and mono or stereo layout. The decoder emits the actual sample
+count for each complete access unit, including a shorter final packet with leading data stream or fill elements.
+M4A and CAF use the same macOS and iOS decoder path. Apply container edits when presenting PCM or seeking
+into a trimmed stream. [CAF and M4A packet copy](media-container.md#aiff-and-caf)
+The preview uses interleaved S16 playback. WAV export uses F32 for ALAC and packed PCM sources.
+[AudioConverter decoding](https://developer.apple.com/documentation/audiotoolbox/encoding-and-decoding-audio) · [ALAC configuration](https://github.com/macosforge/alac/blob/master/ALACMagicCookieDescription.txt)
+
+Use `Probe()` with the concrete configuration. The macOS integration cases preview and seek each 422 profile with
+LPCM, then decode HQ to P210, encode standard 422, and write a MOV with the source LPCM. AVFoundation independently
+reads every video interval and PCM sample and decodes a pattern with distinct adjacent chroma rows. The exported MOV
+also passes repeated seeks on the LPCM clock. The iOS 26.5 Simulator returned `Unsupported` for ProRes decoder
+creation. ProRes preview from an iPhone camera file requires device acceptance. macOS and the iOS Simulator cover
+ALAC playback, repeated seeks, and F32 WAV readback for M4A and CAF with a short final packet and CAF trim.
+
+### Vorbis
+
+The shared software decoder uses the bundled Xiph Vorbis synthesis library on all six targets. Use
+`CodecId::Vorbis`, the three Xiph-laced headers from the sample description, and the source sample
+rate and matching layout. Mono, stereo, 5.1 back, and 7.1 decode to PCM in WAVE speaker order.
+`Probe()` validates the actual configuration. The first accepted packet
+after opening or resetting initializes the overlap and emits no PCM. Each following packet emits at most
+one PCM block with its submitted PTS. Pass the decode-start packet returned by the demuxer after a seek.
+[Vorbis container mapping](media-container.md#vorbis) · [Bundled sources](../third_party/README.md)
+
+### FLAC and MP3 encoding
+
+Set `AudioEncoderConfig::codec` to `CodecId::Flac` or `CodecId::Mp3`. Both use the same `AudioEncoder`
+queue, drain, reset, and cleanup contract as AAC-LC. Use `Probe()` for the selected configuration.
+`AudioEncoder::QueryCapabilities()` continues to describe AAC-LC.
+
+| Codec | PCM input | Output |
+| --- | --- | --- |
+| FLAC | Interleaved S16 or F32 at 8–192 kHz within the FLAC Streamable Subset, mono, stereo, 5.1 back, 5.1 side, or 7.1 | One native FLAC frame per packet and a 34-byte STREAMINFO description. S16 is preserved exactly. F32 is rounded to signed 24-bit PCM with saturation. The final block retains its actual sample count. |
+| MP3 | Interleaved S16 mono/stereo at 32, 44.1, or 48 kHz | One MPEG-1 Layer III frame per packet. `bitrate` selects a standard CBR rate from 32 to 320 kbit/s. The summary carries the encoder delay and tail padding. |
+
+FLAC rates above 65535 Hz must be multiples of 10 Hz. Unsupported sample rates are rejected during configuration validation.
+
+Set `-DHUXERUI_MEDIA_ENABLE_FLAC_ENCODER=ON` and/or `-DHUXERUI_MEDIA_ENABLE_MP3_ENCODER=ON`
+and supply libFLAC or libmp3lame for the target architecture, SDK, and deployment version.
+Both options default to off. The FLAC option can use the dependency's CMake target `FLAC::FLAC`.
+To provide libraries explicitly, set `MEDIA_FLAC_ENCODER_INCLUDE_DIR` and `MEDIA_FLAC_ENCODER_LIBRARY`
+or `MEDIA_MP3_ENCODER_INCLUDE_DIR` and `MEDIA_MP3_ENCODER_LIBRARY`. Explicit library paths must provide
+their link dependencies. A standalone libFLAC static build can disable its Ogg integration.
+For static libFLAC on Windows, use `FLAC::FLAC` so the target propagates `FLAC__NO_DLL`.
+
+The software backends use the same code on all targets. Android and iOS link libraries for the corresponding
+ABI or SDK. Web links Emscripten builds of both libraries into the WASM module. Configure Windows and Linux
+with libraries built for the chosen compiler and architecture.
+
+| Platform | Verification |
+| --- | --- |
+| macOS | Both encoders ran through file write and readback. Independent tools checked FLAC integrity and MP3 gapless output. |
+| iOS | Both encoders ran through file write and readback on the arm64 simulator. |
+| Android | The arm64-v8a test executable linked with both backends. |
+| Web | Both software encoders ran in Chrome via WASM. |
+| Windows and Linux | The same backends can be configured with target libraries. Native verification is pending. |
+
+Use the encoder's `AudioEncodeFormat` to construct the track description and pass packets to the native
+FLAC or MP3 writer. [Writing newly encoded audio](media-container.md#writing-newly-encoded-flac-and-mp3)
+
+### Opus, FLAC, and MP3
+
+| Platform | Opus | FLAC | MP3 | Validation for this batch |
+| --- | --- | --- | --- | --- |
+| macOS | AudioConverter | AudioConverter | AudioConverter | Native decode, PCM preview, repeated seeks, and WAV readback on Apple Silicon |
+| Android API 23+ | NDK MediaCodec | NDK MediaCodec | NDK MediaCodec | Huawei Android 12 device passed file selection, PCM preview, repeated seeks, and WAV readback. PCM preview uses AAudio on API 26+. |
+| iOS 15+ | AudioConverter | AudioConverter | AudioConverter | Native packet decode on iOS Simulator. Physical device playback remains pending. |
+| Windows | Synchronous Media Foundation | Synchronous Media Foundation | Synchronous Media Foundation | Windows 11 passed exact packet PTS and PCM counts after drain and reset, repeated preview seeks, and WAV readback. |
+| Linux | GStreamer `audio/x-opus` | GStreamer `audio/x-flac` | GStreamer `audio/mpeg` Layer III | Ubuntu 24.04 under WSL passed packet decode and reset, repeated preview seeks, and WAV readback with the installed plugins. |
+| Web | WebCodecs `opus` | WebCodecs `flac` | WebCodecs `mp3` | Chrome ran the WASM preview, repeated seeks, and WAV export and save. Runtime support depends on the browser. |
+
+The container mappings, metadata, and packet-copy paths are independent of the platform decoder. Use
+`Probe(config, completion)` to check the selected stream configuration on the running platform.
+
 Availability depends on the requested configuration and installed platform media components. `Probe(config, completion)`
 initializes, negotiates, and releases a decoder asynchronously. Probe success is neither a resource reservation nor a
 promise that a subsequent access unit is valid. Decode-time output negotiation can still fail. Config callbacks are not
 used by Probe. A desktop or mobile probe uses its own worker and dispatches completion after it exits. Web dispatches
 completion on the owning event loop. There is no UI dispatcher.
 
-Windows currently uses the system synchronous transforms, without DXVA or third-party asynchronous MFT enumeration.
-The AVC transform uses `MF_LOW_LATENCY` to keep startup buffering within the shared output reservation bound.
-Its platform output allocation and CPU-copy scratch are bounded by the larger of four configured frames and 64 KiB;
-the system AAC transform requests 48 KiB even for mono/stereo AAC-LC. Normalized output still uses the configured
-single-frame reservation. AAC output must contain exactly 1024 samples and match the next accepted timestamp within
-one 100 ns Media Foundation tick; that Media Foundation truncation is normalized before restoring the original exact packet timestamp.
+Windows uses synchronous Media Foundation decoders. The AVC transform uses `MF_LOW_LATENCY` to bound startup buffering.
+The backend bounds CPU copies by the larger of four configured frames and 64 KiB. Separate FLAC and Opus scratch limits
+accommodate the transforms' maximum working buffers. Normalized output still uses the configured single-frame reservation.
+AAC and Opus check PCM size and the next submitted PTS, with a tolerance of one 100 ns Media Foundation tick. FLAC
+associates decoded blocks with the submitted frame order and sample counts. MP3 reassembles PCM at packet boundaries and
+drains the final synthesis samples at end of stream. The decoder returns the original packet timestamps in all cases.
 Android rejects opaque/vendor CPU layouts it cannot interpret safely. Apple/Android/Web actual fixture tests do not
 validate every hardware model or supported profile/level. Discovery reports hardware facts only where reliably known;
 session implementation identity and hardware selection remain unexposed.
 
-Linux builds require GStreamer app/audio/video development packages 1.24+. Decoding uses installed AAC/H.264
-parser/decoder plugins. Dependencies are explicit; Lib-Media does not install
-packages or bundle FFmpeg. GTK remains a dependency of the existing playback target, but the codec adapter never
-initializes GTK or creates a display connection. The adapter checks appsrc item and byte capacity before each
+Linux builds require GStreamer app/audio/video development packages 1.24+. Decoding uses the installed plugins for
+the configured codec. Lib-Media leaves plugin installation to the host. GTK is a dependency of the playback target.
+The codec adapter runs without a display connection and checks appsrc item and byte capacity before each
 nonblocking push so the codec worker can continue draining appsink. GStreamer is not globally deinitialized on close.
 
 Web requires WebCodecs and the browser's codec support, normally in a secure context. All session methods run on the
@@ -126,6 +297,19 @@ cleanup and final callback dispatch. There is no blocking proxy to another event
   explicit SBR extensions, resampling, and channel mixing are unsupported. Choose S16/F32 and packed/planar PCM;
   sample rate and channel layout must match initialization data. Decoder output includes untrimmed priming/padding;
   the source/container layer owns any trim metadata.
+- Opus uses a complete packet and OpusHead with a 48 kHz output clock. The platform adapters accept family zero.
+  On macOS, Windows, and Linux, configure `-DHUXERUI_MEDIA_ENABLE_OPUS=ON` with target-compatible libopus
+  to decode family one in supported PCM layouts. The container
+  supplies pre-skip and end trim for the consumer to apply. Apple configures AudioConverter to return the complete
+  packet, including a 2.5 ms first packet when pre-skip is zero. Reopen or reset when seeking into another Ogg link.
+  [AudioConverter priming information](https://developer.apple.com/documentation/audiotoolbox/audioconverterprimeinfo)
+- FLAC takes complete native frames and the 34-byte STREAMINFO payload. Match the sample rate and channel count
+  to STREAMINFO. The shared decoder supports 5.1 with back or side surrounds and 7.1 in interleaved or planar
+  S16 and F32. Use `AudioFormat::LayoutFromSpeakerMask()` with the source track's mask to preserve channel
+  positions, and use the source sample clock for seeking and PCM export. Mono and stereo use the platform
+  decoders listed above. MP3 takes complete MPEG Layer III frames with empty initialization data. After a seek, start at
+  the demuxer's `decode_start_pts` to rebuild the MP3 bit reservoir. Linux and Web remove synthesis delay from raw MP3
+  PCM and recover the trailing samples during drain. Apply the track's presentation interval to the resulting PCM.
 - AVC uses avcC and its 1-, 2-, or 4-byte NAL lengths. The initial subset is progressive 8-bit 4:2:0 Baseline/Main/High,
   continuous complete input, at most 16 reference pictures. An SPS may declare frame-number gaps allowed; that flag
   alone does not imply missing pictures or make incomplete input supported. SPS dimensions and in-band SPS updates are validated against
@@ -163,7 +347,9 @@ Oversized packets and impossible configurations fail rather than blocking
 forever. Calls copy bounded data and take short locks; they are not hard-real-time audio callbacks.
 
 Both decoders require at least two copied-input slots. Audio requires at least four output slots and enough output bytes
-for four 1024-sample frames: Android MediaCodec decoding can require more than two units before returning its first PCM frame.
+for four maximum-size decoded packets. The sample bound is 1024 for AAC, the configured frame length for ALAC,
+5760 for Opus, the STREAMINFO maximum block size for FLAC, and 1152 for MP3 at MPEG-1 rates or 576 at lower rates.
+Android MediaCodec can buffer several packets before returning its first PCM frame.
 Video conservatively requires 34 output slots and maximum-frame byte reservations: up to 16 platform delayed frames, 16 presentation-order
 slots, and progress headroom. The initial implementation retains a 16-frame presentation window until Finish, even for
 low-delay streams. This is a deliberate conservative bound for the decoding milestone, not a low-latency playback claim.
@@ -237,7 +423,8 @@ reconfiguring a consumer, and each frame also carries its complete format. No PC
 the decoders. It accepts CPU I420/NV12, progressive eight-bit 4:2:0 SDR pictures. Dimensions must be positive, even,
 and at most 8192×8192, with a full visible rectangle, square pixels, and no rotation. Each input frame must match the
 configured format; row/pixel strides may vary. The library copies active samples before returning `Accepted`.
-No resizing, RGB conversion, HDR, GPU surface input, HEVC, muxing, or dynamic stream reconfiguration is included.
+The encoder takes the supplied CPU pixel values and format as-is. For container output, pass its configuration
+and access units to [`MediaMuxer`](media-container.md).
 
 Choose `H264Profile::Baseline`, `Main`, or `High`; the default is High. Profile and `max_b_frames` are independent:
 
@@ -250,6 +437,8 @@ Choose `H264Profile::Baseline`, `Main`, or `High`; the default is High. Profile 
 The expected frame rate is a positive rational at most 240 fps and guides compression/rate control. PTS and supplied
 positive duration remain authoritative, including variable frame intervals. PTS must increase strictly both as exact
 rational time and after microsecond rounding. Use a new session to change geometry, profile, bitrate, or color metadata.
+`bitrate` sets the target average in bits per second. The encoder may adjust the target. On Linux, the library
+converts the target to the nearest whole kbit/s within the GStreamer encoder's property range.
 `key_frame_interval` is a target distance in pictures. `RequestKeyFrame()` coalesces requests for a future IDR; it does
 not identify a specific input picture. Packet `key_frame` is derived from actual IDR syntax.
 
@@ -266,6 +455,12 @@ reliable platform timing. Android/Web leave it absent. Windows uses a bounded fi
 pictures and omits DTS once variable input timing makes that clock unsuitable for the input timeline. Do not derive
 DTS from PTS or assume absent DTS means presentation order. A muxer must handle that limitation explicitly.
 
+The reordered MP4 export uses the source track's clock when available and falls back to 9 MHz. It preserves source
+PTS and converts the first reported DTS to the output clock. The same converted frame duration is written to MP4
+and used to advance DTS, preserving the final displayed picture's interval to the output clock's precision even
+when another picture follows it in decode order. Export requires DTS in this mode. The Baseline path explicitly
+disables reordering.
+
 The default video limits are four copied inputs/64 MiB and eight compressed outputs/32 MiB, with 4 MiB maximum per
 packet. Input must fit one packed picture. Output must fit at least two full maximum-packet reservations, or
 `max_b_frames + 2` for a positive bound. Adapter controls use a progress window of at most 32 pictures and may require
@@ -278,10 +473,10 @@ fails with `ResourceExhausted`. Platform codec allocations and bounded conversio
 | Platform | Backend and controls | Validation |
 | --- | --- | --- |
 | Windows | System synchronous H.264 MFT; Baseline/Main/High, numeric B bounds 0..2 and Auto | Native round trips, real B reordering, requested IDR, variable PTS, crop, padded input and cleanup on Windows 11 |
-| Linux | GStreamer `x264enc` + `h264parse`; Baseline/Main/High, numeric B bounds 0..16 and Auto; bitrate must be integral kbit/s | Headless native round trips and shared contracts on Ubuntu 24.04/WSL; no GTK initialization |
-| Android | NDK MediaCodec API 28+; Main/High numeric B bounds require API 29+, with codec confirmation for positive bounds; interpretable packed I420/NV12 input only | arm64 build; encoder hardware validation pending |
-| iOS | Independent VideoToolbox implementation; zero or Auto B pictures; positive numeric bounds return `Unsupported` | Build/device validation pending |
-| macOS | Independent VideoToolbox implementation with the same B-policy limitation | Build/device validation pending |
+| Linux | GStreamer `x264enc` + `h264parse`; Baseline/Main/High, numeric B bounds 0..16 and Auto | Headless native round trips and shared contracts on Ubuntu 24.04/WSL; no GTK initialization |
+| Android | NDK MediaCodec API 28+; Main/High numeric B bounds require API 29+, with codec confirmation for positive bounds; interpretable packed I420/NV12 CPU input or Surface input | Baseline software fallback, Surface recording with 4 Mbps negotiated to 4.8 Mbps, and MP4 readback on Android 12 (TAS-AN00) |
+| iOS | Independent VideoToolbox implementation; zero or Auto B pictures; positive numeric bounds return `Unsupported` | Simulator Baseline/Main/High round trips and High profile automatic B pictures with variable-frame-rate MP4 readback |
+| macOS | Independent VideoToolbox implementation with the same B-policy limitation | Native H.264 round trips and two-slot output regression on Apple Silicon |
 | Web | WebCodecs quality mode; Baseline with zero/Auto, Main/High with Auto only | Chrome C++/WASM Baseline/Main/High round trips and Node bridge contracts |
 
 The library minimum on Android remains API 23; video encoding resolves newer NDK entry points at runtime and
@@ -290,6 +485,42 @@ application. Apple `MaxFrameDelayCount` bounds retained work; it is not treated 
 WebCodecs has no portable exact B control, so Main/High with the default zero policy returns `Unsupported`.
 Web uses quality mode because realtime mode permits dropped pictures. A nonterminal flush makes progress within
 the reserved window without discarding accepted input. Probe success does not guarantee later output negotiation.
+
+### HEVC
+
+Set `VideoEncoderConfig::codec = CodecId::Hevc` and choose the input layout. I420 and NV12 request Main.
+P010 requests Main10. Both take even SDR 4:2:0 pictures with the same geometry and queue contracts as H.264.
+The session emits `VideoEncodeFormat::codec = CodecId::Hevc`, an `hvcC` record with complete VPS/SPS/PPS,
+and four-byte-length access units. Repeated parameter sets and delimiters are checked and removed so the
+packets can be muxed with the `hvc1` sample entry. The first encoded picture must be IDR, and packet key flags
+identify actual IDR pictures. When configuring a decoder or muxer, use the codec, initialization record, and
+coded/visible geometry from the format event.
+
+Use `Probe()` with the full configuration for HEVC. The video `QueryCapabilities()` snapshots describe H.264.
+The available component, CPU pixel layout, bit depth, and B-picture policy can vary independently.
+When a backend omits DTS, export can use PTS as decode time only when decode order is known to match presentation order.
+The example uses automatic B-picture selection for HEVC on Web and the iOS Simulator. On Web, it checks that
+packet PTS strictly increase before using them as DTS. On the iOS Simulator, it uses the encoder's DTS.
+The simulator HEVC adapter waits for its reserved encoding window to fill before forcing nonterminal output
+when VideoToolbox rejects `MaxFrameDelayCount`. End of stream drains any remaining pictures.
+
+| Platform | HEVC backend | Validation |
+| --- | --- | --- |
+| Android | NDK MediaCodec, CPU byte buffers. P010 requires API 33+ and a codec exposing that layout. Encoding requires API 28+. | Main encode, `hvc1` MP4 readback, and decode on Android 12 hardware. The system software encoder was used. |
+| iOS | Independent VideoToolbox adapter. Physical device availability is configuration dependent. The simulator requires automatic B-picture selection. | Simulator Main and Main10 `hvc1` MP4 round trips with reordered PTS and variable frame durations. Main preview export checks every picture's presentation interval. |
+| macOS | Independent VideoToolbox adapter. Zero or automatic B pictures. | Main and Main10 encode, `hvc1` MP4 readback, and decode on Apple Silicon. |
+| Windows | Synchronous Media Foundation CPU transforms and D3D11 hardware encoding for SDR Main. Main10 depends on the CPU transform accepting P010. Decoder output retains signaled BT.2020 primaries and matrix, PQ or HLG transfer, and nominal range. | Intel hardware encoded 20 SDK texture pictures to MP4, and Linux independently decoded and verified the watermarks. Windows CPU round trips and GPU transcode require a suitable installed HEVC decoder and remain pending. |
+| Linux | GStreamer `h265parse` with an installed decoder and `x265enc` for encoding. CPU P010 uses GStreamer conversion. | Main and Main10 CPU round trips and preview export passed under Ubuntu 24.04/WSL with GStreamer 1.24.2. The Main10 preview and export retain the rotated MOV's presentation geometry. |
+| Web | WebCodecs with automatic B-picture selection. Main10 decode requires CPU `I420P10` frames. Main10 encode requires the browser to accept the profile and ten-bit input. | Main C++/WASM encode/decode and preview export passed in Chrome. The test browser rejected Main10 encoding and decoded Main10 without exposing CPU YUV planes. |
+
+### GPU video
+
+For SDR H.264 and HEVC Main, select `VideoStorage::Platform` in the decoder and encoder configurations and probe the
+chosen codec. Read the storage kind through `VideoFrame::Storage()`. Web uses `VideoPixelFormat::Opaque` and retains
+the browser image through preview publication and encoding.
+Use `MakeVideoFrame()` to retain a published SDK texture image for `VideoEncoder::TrySubmit()`. The frame carries
+explicit PTS and remains fixed across newer publications and queue retries.
+See [GPU video](gpu-video.md) for single-frame SDK textures, preview publication, and the validation matrix.
 
 ### Bounded encoding pump
 
@@ -345,8 +576,8 @@ Initialize `next = 0` and `finishing = false`. Call from scheduled work after re
 do not busy-wait on the UI/event-loop thread. `true` means EOS was consumed and the pump should stop. `Finish()` seals
 input; keep draining until EOS. `Reset()` can discard a running/draining stream immediately, and `Close()` starts
 asynchronous cleanup. Use owned/weak callback captures and observe `cleanup_completed` when resource release matters.
-The Frames preview's [streaming round trip](../examples/preview/src/decoded_clip.cpp) retains at most one pending
-source frame, packet, and decoded picture rather than collecting a whole clip.
+The Frames preview's [streaming round trip](../examples/preview/src/decoded_clip.cpp) uses bounded queues. It
+submits individual pictures in the Baseline path and groups up to four in the reordered path.
 
 ## Validation
 
@@ -364,14 +595,36 @@ order, format events, EOS, repeated reset, move/destructor retirement, and CPU d
 cases exercise allocation failures, matching 100 ns PTS, session worker isolation and exit, tight Apple AAC input
 credit, legacy Android output metadata, and appsrc backpressure when GStreamer tests are enabled.
 
+On Windows and Linux, `media_codec_native_mp3`, `media_codec_native_flac`, and `media_codec_native_opus` demux
+complete audio fixtures and compare decoded packet counts, exact PTS, and PCM sample totals across a reset and second
+drain. The cases report a skip when the configuration is unsupported by the installed media components.
+
+The VP8 and VP9 native cases run `media_codec_native_tests --video <fixture>` and check frame counts, exact PTS,
+drain, reset, and retained output. For device runs, stage the files from `tests/fixtures/container` and run
+`media_container_preview_tests --vpx <fixture-directory>` for preview, repeated seeks, and WebM/MKV copy.
+Build with `HUXERUI_MEDIA_BUILD_TESTS=ON` and the SDK's testing component.
+
 For the browser bridge, serve the repository over localhost and open
 [tests/codec_web_native.html](../tests/codec_web_native.html). It decodes the same AAC/AVC fixtures through WebCodecs,
 checks CPU copies/counts/EOS, and releases the codecs. With Web tests enabled, build `media_codec_web_native` and serve
 its generated `tests/codec_wasm.html` beside the JS/WASM/data files. That test invokes the C++ AudioDecoder and
 VideoDecoder APIs, decodes both fixtures, resets both sessions, and observes cleanup while retaining CPU output.
-The separate Node test injects late support, flush, and copy completions after retirement. Controlled worker shutdown
+Open `tests/codec_wasm.html?storage=platform` to disable browser pixel reads and verify the SDK texture after reset
+and cleanup. Open `tests/codec_wasm.html?backpressure=1` to stall the WebCodecs queue and check reference packets against
+both input limits, then resume and drain. The separate Node test checks platform frame ownership and injects late support, flush, and copy
+completions after retirement. Controlled worker shutdown
 still needs dedicated validation. Physical iOS devices, Linux hardware/plugin diversity, stress/RSS, and release-failure injection
 in platform APIs remain validation work; shared fake-backend failure tests do not replace those checks.
+
+On macOS, Windows, and Linux with `HuxerUI::testing` available, `media_container_preview` verifies repeated seeks,
+PCM across a zero-pre-skip Ogg link, WAV sample counts, and movie export and readback. Windows and Linux check that the
+MP3 waveform begins at the start of the trimmed WAV. The Linux run also verifies Main and rotated Main10 preview export.
+The Matroska HEVC case verifies packet copy and repeated preview seeks where the decoder is available.
+For Web, build `media_container_preview_tests` and serve the generated `tests/container_preview_wasm.html` with its
+JS/WASM/data files. Click **Run preview checks** to authorize browser audio. The test exercises VP8 and VP9 with Opus,
+repeated seeks, WebM/MKV packet copy, and audio packet copy with a yielding application callback. Regular and fragmented
+AAC retain their packets and timing. The Web M4A has its index after the media data. The Web and iOS Simulator runs also
+encode the Main HEVC fixture and compare the exported picture timestamps.
 
 A local Apple Silicon Release archive comparison against the pre-codec commit grew from approximately 0.54 MiB to
 1.04 MiB (about 0.50 MiB). These figures exclude system frameworks and vary by toolchain. The existing macOS preview,
@@ -398,8 +651,9 @@ output. Android compilation and static Apple review do not replace device runs; 
 Capability discovery adds `media_codec_capabilities`, `media_codec_capabilities_contract` on native targets, and
 `media_codec_capabilities_web_contract` when Node is available. The public API test queries all four codecs without
 Runtime or Install. Shared tests cover unknown versus unavailable evidence, independent workers, capture cleanup,
-post-TLS completion, and discovery failures. Node checks bounded reference queries, unchanged configuration evidence,
+post-TLS completion, discovery failures, and a rejected audio reference followed by support at another rate.
+Node checks bounded reference queries, unchanged configuration evidence,
 and promise retirement. Run the subset with `ctest --test-dir <build> -R media_codec_capabilities --output-on-failure`.
 For a browser, build `media_codec_capabilities_tests` and serve the generated `tests/codec_capabilities_wasm.html`.
-Windows/Linux native queries and Android/Web compilation are validated. Apple capability compilation and device
-validation remain pending; prior codec-session validation does not validate the new discovery adapter.
+Windows/Linux and macOS native queries and Android/Web compilation are validated. iOS device
+validation remains pending; prior codec-session validation does not validate the new discovery adapter.

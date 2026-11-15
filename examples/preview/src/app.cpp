@@ -16,6 +16,14 @@ using namespace huxerui::media;
 
 namespace {
 
+#if defined(__APPLE__) && TARGET_OS_IOS
+constexpr bool photos_preview_supported = true;
+#else
+constexpr bool photos_preview_supported = false;
+#endif
+
+enum class PreviewSource { Movie, Audio, Photos, Sample };
+
 std::string TimeLabel(MediaTime time) {
   const auto seconds = static_cast<long long>(std::max(0.0, time.count()));
   std::ostringstream text;
@@ -292,21 +300,18 @@ View MediaPage(bool music) {
 }
 
 [[huxerui::composable]]
-View LibraryPage() {
-  auto picker = UseMediaPicker();
+View LibraryPage(State<bool> browse, State<bool> multiple, State<std::shared_ptr<std::vector<FileReference>>> selection) {
   auto library = UseMediaLibrary();
   auto documents = UseService<FilePicker>();
   auto tasks = UseTaskScope();
   auto current = UseState(TaskHandle{});
   auto busy = UseState(false);
-  auto multiple = UseState(false);
   auto capabilities = UseState(MediaLibraryCapabilities{});
   auto notice = UseState(std::string("Checking platform media support..."));
-  auto selection = UseState(std::make_shared<std::vector<FileReference>>());
   auto temporary = UseApplication().Directories().temporary_directory;
-  Lifecycle([tasks, picker, capabilities, notice] {
-    auto task = tasks.Launch([picker, capabilities, notice]() -> Task<void> {
-      auto result = co_await picker.CapabilitiesAsync();
+  Lifecycle([tasks, library, capabilities, notice] {
+    auto task = tasks.Launch([library, capabilities, notice]() -> Task<void> {
+      auto result = co_await library.CapabilitiesAsync();
       if (!result.Succeeded()) notice = result.Error().message;
       else {
         capabilities = result.Value();
@@ -320,10 +325,13 @@ View LibraryPage() {
     return [task] { task.Cancel(); };
   });
   const auto multiple_limit = std::min(3u, capabilities->max_selection_count);
-  auto pick = [=](MediaPickerFilter filter) {
+  auto pick = [=](MediaFilter filter) {
     busy = true;
     current = tasks.Launch([=]() -> Task<void> {
-      auto result = co_await picker.PickAsync({filter, multiple ? multiple_limit : 1u});
+      auto result = co_await library.PickAsync(SystemMediaPickerOptions{
+          .filter = filter,
+          .selection_limit = multiple ? multiple_limit : 1u,
+      });
       if (!result.Succeeded()) notice = result.Error().message;
       else {
         auto chosen = std::move(result).Value();
@@ -372,13 +380,16 @@ View LibraryPage() {
   const bool can_save = capabilities->can_save && documents->CanOpenFiles() && !busy;
   return Column {
     Text("Photos & videos", TextRole::Title),
+    Button("Browse media library").OnClick([browse] { browse = true; })
+        .With(Enabled{capabilities->can_browse && !busy}),
     Button(multiple ? "Multiple selection (up to " + std::to_string(multiple_limit) + ")" :
         "Single selection")
-        .OnClick([multiple] { multiple = !multiple; }).With(Enabled{can_pick && multiple_limit > 1}),
+        .OnClick([multiple] { multiple = !multiple; })
+        .With(Enabled{!busy && (capabilities->can_browse || multiple_limit > 1)}),
     Flow {
-      Button("Choose images").OnClick([pick] { pick(MediaPickerFilter::Images); }).With(Enabled{can_pick}),
-      Button("Choose videos").OnClick([pick] { pick(MediaPickerFilter::Videos); }).With(Enabled{can_pick}),
-      Button("Choose both").OnClick([pick] { pick(MediaPickerFilter::ImagesAndVideos); }).With(Enabled{can_pick}),
+      Button("Choose images").OnClick([pick] { pick(MediaFilter::Images); }).With(Enabled{can_pick}),
+      Button("Choose videos").OnClick([pick] { pick(MediaFilter::Videos); }).With(Enabled{can_pick}),
+      Button("Choose both").OnClick([pick] { pick(MediaFilter::ImagesAndVideos); }).With(Enabled{can_pick}),
     }.With(Spacing(12.0F)),
     Text(names.empty() ? "No media selected." : names),
     Button("Save first selection").OnClick([save, selection, notice] {
@@ -408,41 +419,174 @@ View LibraryPage() {
 
 [[huxerui::composable]]
 View FramesPage() {
-  auto texture = UseState(std::shared_ptr<ExternalTexture>{});
-  auto notice = UseState(std::string(media_preview::frame_texture_supported
-      ? "Choose decoded playback or an H.264 encoding roundtrip." : "Frame preview is unavailable on this platform."));
-  auto playing = UseState(false);
-  auto paused = UseState(false);
   auto tasks = UseTaskScope();
+  auto picker = UseService<FilePicker>();
+  auto library = UseMediaLibrary();
   auto resources = UseService<Resources>();
-  auto play = [texture, playing, paused, tasks, resources, notice](bool with_audio, bool encode = false) {
-    if (!media_preview::frame_texture_supported || playing) return;
-    playing = true;
+  const auto temporary = UseApplication().Directories().temporary_directory;
+  auto current = UseState(TaskHandle{});
+  auto source = UseState(std::shared_ptr<const File>{});
+  auto output = UseState(std::shared_ptr<const File>{});
+  auto texture = UseState(std::shared_ptr<ExternalTexture>{});
+  auto notice = UseState(std::string("Open a movie or audio file, or play the bundled MP4."));
+  auto audio_mode = UseState(false);
+  auto video_storage = UseState(VideoStorage::Cpu);
+  auto audio_copy = UseState(false);
+  auto busy = UseState(false);
+  auto paused = UseState(false);
+  auto position = UseState(0.0F);
+  auto duration = UseState(0.0F);
+  auto requested_seek = UseState(std::optional<float>{});
+  auto seek_draft = UseState(std::optional<float>{});
+
+  auto play = [=](std::shared_ptr<const File> staged, bool audio, VideoStorage storage) {
+    current->Cancel();
+    source = staged;
+    output = std::shared_ptr<const File>{};
+    texture = std::shared_ptr<ExternalTexture>{};
+    audio_mode = audio;
+    audio_copy = false;
     paused = false;
-    notice = encode ? "Encoding and playing H.264..." : with_audio ? "Playing A/V sync clip..." : "Playing video clip...";
-    tasks.Launch([texture, playing, paused, resources, notice, with_audio, encode]() -> Task<void> {
+    position = 0.0F;
+    duration = 0.0F;
+    requested_seek = std::optional<float>{};
+    seek_draft = std::optional<float>{};
+    current = tasks.Launch([=]() -> Task<void> {
       try {
-        texture = media_preview::MakeFrameTexture(encode ? Size{320, 180} : Size{240, 180});
-        if (encode) notice = co_await media_preview::PlayEncodedClip(texture, [paused]() -> bool { return paused; });
-        else notice = co_await media_preview::PlayDecodedClip(resources, texture, with_audio,
-                                                              [paused]() -> bool { return paused; });
+        media_preview::ClipControls controls{
+            .reset_video = [texture, storage](Size size, const std::shared_ptr<ExternalTexture>& surface) {
+              texture = surface ? surface : media_preview::MakeFrameTexture(size, storage);
+            },
+            .publish = [texture](const VideoFrame& frame) {
+              const std::shared_ptr<ExternalTexture> image = texture;
+              media_preview::PublishFrame(*image, frame);
+            },
+            .paused = [paused]() -> bool { return paused; },
+            .take_seek = [requested_seek]() -> std::optional<float> {
+              const std::optional<float> request = requested_seek;
+              if (request) requested_seek = std::optional<float>{};
+              return request;
+            },
+            .position = [position, duration](float at, float end) { position = at; duration = end; },
+            .audio_info = [audio_copy, notice](bool can_copy, const std::optional<MediaAudioMetadata>& tags) {
+              audio_copy = can_copy;
+              if (tags && !tags->title.empty())
+                notice = tags->artist.empty() ? tags->title : tags->title + " — " + tags->artist;
+            },
+        };
+        if (audio) co_await media_preview::PlayAudio(staged, std::move(controls));
+        else co_await media_preview::PlayContainer(staged, std::move(controls), storage);
       } catch (const std::exception& error) {
         notice = error.what();
       }
-      playing = false;
     });
   };
+
+  auto open = [=](PreviewSource input) {
+    if (busy) return;
+    busy = true;
+    tasks.Launch([=]() -> Task<void> {
+      try {
+        const bool sample = input == PreviewSource::Sample;
+        const bool audio = input == PreviewSource::Audio;
+        const bool from_photos = input == PreviewSource::Photos;
+        std::optional<FileReference> chosen;
+        if (from_photos) {
+          auto selected = media_preview::Require(
+              co_await library.PickAsync(SystemMediaPickerOptions{.filter = MediaFilter::Videos}));
+          if (!selected.empty()) chosen = std::move(selected.front());
+        } else if (!sample) {
+          const auto filter = audio ? FilePickerFilter{.name = "Audio",
+                                                       .extensions = {"m4a", "aif", "aiff", "caf", "w64", "ogg", "oga", "opus", "flac", "mp3", "webm", "mka"},
+                                                       .content_types = {"audio/*", "application/ogg", "video/webm", "video/x-matroska"}}
+                                    : FilePickerFilter{.name = "Movies", .extensions = {"mp4", "m4v", "mov", "webm", "mkv", "ts", "avi"},
+                                                       .content_types = {"video/*"}};
+          chosen = co_await picker->OpenFileAsync(filter);
+        }
+        if (sample || chosen) {
+          auto staged = co_await media_preview::StageClip(temporary, std::move(chosen), resources, from_photos);
+          notice = sample ? "Bundled H.264/AAC MP4" : audio ? "Selected audio" : "Selected movie";
+          play(std::move(staged), audio, video_storage);
+        }
+      } catch (const std::exception& error) {
+        notice = error.what();
+      }
+      busy = false;
+    });
+  };
+
   const std::shared_ptr<ExternalTexture> image = texture;
-  const bool can_play = media_preview::frame_texture_supported && !playing;
+  const auto storage = video_storage.Get();
+  const auto prepare = [=] {
+    const std::shared_ptr<const File> input_file = source;
+    const bool audio = audio_mode;
+    if (busy || !input_file) return;
+    output = std::shared_ptr<const File>{};
+    busy = true;
+    tasks.Launch([=]() -> Task<void> {
+      try {
+        if (audio) output = co_await media_preview::CopyAudioClip(input_file, temporary);
+        else output = co_await media_preview::CopyClip(input_file, temporary);
+        notice = "Copy reopened successfully.";
+      } catch (const std::exception& error) {
+        notice = error.what();
+      }
+      busy = false;
+    });
+  };
+  const bool can_prepare = !busy && bool(source.Get());
+  const bool can_save = !busy && bool(output.Get()) && picker->CanSaveFiles();
   return Column {
-    Text("Decoded playback", TextRole::Title),
+    Text("File preview", TextRole::Title),
     (image ? Image(image).Fit(ImageFit::Contain).With(Frame{.width = 300.0F, .height = 180.0F}) : View{}),
+    Slider(seek_draft->value_or(position)).Range(0.0F, std::max(0.01F, float(duration)))
+        .OnChanged([seek_draft](float value) { seek_draft = value; })
+        .OnCommitted([requested_seek, seek_draft](float value) {
+          requested_seek = value;
+          seek_draft = std::optional<float>{};
+        })
+        .OnCanceled([seek_draft] { seek_draft = std::optional<float>{}; })
+        .With(Enabled{duration > 0}, Semantics{.label = "Preview position"}),
     Flow {
-      Button("Play video").OnClick([play] { play(false); }).With(Enabled{can_play}),
-      Button("Play A/V sync").OnClick([play] { play(true); }).With(Enabled{can_play}),
-      Button("Encode H.264").OnClick([play] { play(false, true); }).With(Enabled{can_play}),
-      Button(playing && paused ? "Resume" : "Pause")
-          .OnClick([paused] { paused = !paused; }).With(Enabled{playing}),
+      (media_preview::gpu_video_supported ? Button(storage == VideoStorage::Platform ? "GPU video" : "CPU video")
+          .OnClick([=] {
+            const auto next = storage == VideoStorage::Platform ? VideoStorage::Cpu : VideoStorage::Platform;
+            video_storage = next;
+            const std::shared_ptr<const File> input_file = source;
+            if (input_file && !audio_mode) play(input_file, false, next);
+          }).With(Enabled{!busy && !audio_mode}) : View{}),
+      Button("Open movie").OnClick([open] { open(PreviewSource::Movie); })
+          .With(Enabled{media_preview::frame_texture_supported && picker->CanOpenFiles() && !busy}),
+      (photos_preview_supported ? Button("Open from Photos").OnClick([open] { open(PreviewSource::Photos); })
+          .With(Enabled{!busy}) : View{}),
+      Button("Open audio").OnClick([open] { open(PreviewSource::Audio); }).With(Enabled{picker->CanOpenFiles() && !busy}),
+      Button("Play sample").OnClick([open] { open(PreviewSource::Sample); })
+          .With(Enabled{media_preview::frame_texture_supported && !busy}),
+      Button(paused ? "Resume" : "Pause").OnClick([paused] { paused = !paused; })
+          .With(Enabled{duration > 0 || (audio_mode && position > 0)}),
+      Button(audio_mode ? "Copy Audio" : "Copy Movie").OnClick(prepare)
+          .With(Enabled{can_prepare && (!audio_mode || audio_copy)}),
+      Button(audio_mode ? "Save Audio" : "Save Movie").OnClick([=] {
+        const std::shared_ptr<const File> output_file = output;
+        if (busy || !output_file) return;
+        const bool audio = audio_mode;
+        busy = true;
+        tasks.Launch([=]() -> Task<void> {
+          try {
+            const auto name = output_file->Name();
+            const auto extension = name.substr(name.find_last_of('.') + 1);
+            const auto saved = co_await picker->SaveFileAsync(*output_file, {
+                .suggested_name = "preview-copy." + extension,
+                .filter = {.name = audio ? "Audio" : "Movie", .extensions = {extension},
+                           .content_types = {audio ? "audio/*" : "video/*"}}});
+            notice = audio ? (saved ? "Audio saved." : "Audio was not saved.")
+                           : (saved ? "Movie saved." : "Movie was not saved.");
+          } catch (const std::exception& error) {
+            notice = error.what();
+          }
+          busy = false;
+        });
+      }).With(Enabled{can_save}),
     }.With(Spacing(10.0F)),
     Text(notice),
   }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
@@ -451,20 +595,32 @@ View FramesPage() {
 [[huxerui::composable]]
 View MediaContent() {
   auto selected = UseState(std::size_t{0});
+  auto browse = UseState(false);
+  auto multiple = UseState(false);
+  auto library_selection = UseState(std::make_shared<std::vector<FileReference>>());
   const std::size_t page = selected;
   const bool compact = UseViewportClass() == ViewportClass::Compact;
-  return Column {
+  return browse ? MediaLibraryPicker({
+    .selection_limit = multiple.Get() ? 3u : 1u,
+    .title = "Photos & videos",
+    .style = {.confirm_button = UseEnvironment<ButtonStyle>(), .grid_columns = 3, .grid_spacing = 2.0F},
+    .on_confirm = [browse, library_selection](std::vector<FileReference> files) {
+      library_selection = std::make_shared<std::vector<FileReference>>(std::move(files));
+      browse = false;
+    },
+    .on_cancel = [browse] { browse = false; },
+  }) : View(Column {
     TopAppBar("Media"),
     ScrollView(Column {
       Text("HUXERUI / MEDIA PREVIEW", TextRole::Label).With(Foreground(UseTheme().colors.on_surface_variant)),
       Tabs({"Video", "Music", "Library", "Frames"}, selected).OnChanged([selected](std::size_t index) { selected = index; }),
       (page == 3 ? FramesPage() :
-       page == 2 ? LibraryPage() : MediaPage(page == 1)).Key(page),
+       page == 2 ? LibraryPage(browse, multiple, library_selection) : MediaPage(page == 1)).Key(page),
       Text("Switching pages stops playback and clears the current source.", TextRole::Label)
           .With(Foreground(UseTheme().colors.on_surface_variant)),
     }.With(Frame{.max_width = 1000.0F}, Padding(compact ? 16.0F : 32.0F),
         Spacing(20.0F), CrossAlign(CrossAxisAlignment::Stretch))).With(Grow()),
-  }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(UseTheme().colors.background));
+  }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(UseTheme().colors.background)));
 }
 
 [[huxerui::composable]]
@@ -519,9 +675,15 @@ View PreviewTheme() {
   return Theme(overrides, MediaContent());
 }
 
+[[huxerui::composable]]
+View PreviewAppearance() {
+  return Theme(UseSystemThemeBrightness() == ThemeBrightness::Dark ? FlatDarkThemeDefinition() : FlatThemeDefinition(),
+               PreviewTheme());
+}
+
 } // namespace
 
-View App() { return FlatDarkTheme(PreviewTheme()); }
+View App() { return PreviewAppearance(); }
 
 const Application application{
     App,

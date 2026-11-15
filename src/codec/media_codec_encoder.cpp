@@ -4,6 +4,16 @@
 
 namespace huxerui::media {
 namespace {
+auto AudioBackend(CodecId codec) {
+#ifdef MEDIA_HAS_FLAC_ENCODER
+  if (codec == CodecId::Flac) return detail::MakeFlacEncoderBackend;
+#endif
+#ifdef MEDIA_HAS_MP3_ENCODER
+  if (codec == CodecId::Mp3) return detail::MakeMp3EncoderBackend;
+#endif
+  return detail::MakeAudioEncoderBackend;
+}
+
 struct EncoderProbe : std::enable_shared_from_this<EncoderProbe> {
   AudioEncoderConfig config;
   std::function<void(CodecResult<void>)> completion;
@@ -24,7 +34,7 @@ struct EncoderProbe : std::enable_shared_from_this<EncoderProbe> {
     try {
       if (!backend) {
         result = detail::ValidateAudioEncoderConfig(config);
-        if (result.Succeeded()) { backend = detail::MakeAudioEncoderBackend(); result = backend->Open(config); }
+        if (result.Succeeded()) { backend = AudioBackend(config.codec)(); result = backend->Open(config); }
       }
       if (result.Succeeded()) {
         auto ready = backend->Ready();
@@ -58,7 +68,7 @@ AudioEncoder& AudioEncoder::operator=(AudioEncoder&& other) noexcept {
 }
 AudioEncoder::~AudioEncoder() { Close(); }
 CodecResult<AudioEncoder> AudioEncoder::Create(const AudioEncoderConfig& config) {
-  auto state = detail::AudioEncoderState::Create(config);
+  auto state = detail::AudioEncoderState::Create(config, AudioBackend(config.codec));
   if (!state.Succeeded()) return CodecResult<AudioEncoder>::Failure(state.Error());
   return CodecResult<AudioEncoder>::Success(AudioEncoder(std::move(state).Value()));
 }
@@ -79,6 +89,13 @@ CodecResult<void> AudioEncoder::Finish() { return state_ ? state_->Finish() : Cl
 CodecResult<void> AudioEncoder::Reset() { return state_ ? state_->Reset() : Closed<void>(); }
 void AudioEncoder::Close() noexcept { if (state_) state_->Close(); }
 namespace {
+auto VideoBackend(const VideoEncoderConfig& config) {
+#ifdef MEDIA_HAS_AOM
+  if (config.codec == CodecId::Av1) return detail::MakeAv1EncoderBackend;
+#endif
+  return detail::MakeVideoEncoderBackend;
+}
+
 struct VideoEncoderProbe : std::enable_shared_from_this<VideoEncoderProbe> {
   VideoEncoderConfig config;
   std::function<void(CodecResult<void>)> completion;
@@ -100,7 +117,7 @@ struct VideoEncoderProbe : std::enable_shared_from_this<VideoEncoderProbe> {
       if (!backend) {
         auto valid = detail::ValidateVideoEncoderConfig(config);
         if (!valid.Succeeded()) result = CodecResult<void>::Failure(valid.Error());
-        else { backend = detail::MakeVideoEncoderBackend(); result = backend->Open(config); }
+        else { backend = VideoBackend(config)(); result = backend->Open(config); }
       }
       if (result.Succeeded()) {
         auto ready = backend->Ready();
@@ -133,7 +150,7 @@ VideoEncoder& VideoEncoder::operator=(VideoEncoder&& other) noexcept {
 }
 VideoEncoder::~VideoEncoder() { Close(); }
 CodecResult<VideoEncoder> VideoEncoder::Create(const VideoEncoderConfig& config) {
-  auto state = detail::VideoEncoderState::Create(config);
+  auto state = detail::VideoEncoderState::Create(config, VideoBackend(config));
   if (!state.Succeeded()) return CodecResult<VideoEncoder>::Failure(state.Error());
   return CodecResult<VideoEncoder>::Success(VideoEncoder(std::move(state).Value()));
 }

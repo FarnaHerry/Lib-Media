@@ -1,18 +1,24 @@
 #pragma once
 
 /// @file
-/// @brief Exact media timestamps, compressed access units, and CPU audio and video frames.
+/// @brief Shared codec identifiers, exact media timestamps, compressed access units, and decoded media frames.
 ///
 /// Include <huxerui/media_format.h> and link HuxerUI::Media. These values can be used in headless code.
-/// Use <huxerui/media_codec.h> to decode compressed packets or encode PCM/CPU video through bounded, headless sessions.
-/// When constructing frames yourself, call Validate() before using their format, timing, and planes.
+/// Use <huxerui/media_codec.h> to decode compressed packets or encode PCM and video through bounded, headless sessions.
+/// When constructing frames yourself, call Validate() before using their format, timing, and storage.
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 #include <huxerui/data.h>
 
 namespace huxerui::media {
+
+namespace detail {
+struct PlatformVideoStorage;
+struct VideoFrameAccess;
+}
 
 /// @brief An exact media timeline position or duration expressed as ticks / timescale seconds.
 ///
@@ -67,7 +73,13 @@ enum class AudioChannelLayout {
   /// One center channel.
   Mono,
   /// Two channels in left, right order.
-  Stereo
+  Stereo,
+  /// Six channels in front left, front right, center, LFE, back left, back right order.
+  Surround51Back,
+  /// Six channels in front left, front right, center, LFE, side left, side right order.
+  Surround51Side,
+  /// Eight channels in front left, front right, center, LFE, back left, back right, side left, side right order.
+  Surround71
 };
 
 /// @brief PCM sample rate, representation, packing, and ordered channel layout.
@@ -82,12 +94,20 @@ struct AudioFormat {
   AudioSampleFormat sample_format = AudioSampleFormat::F32;
   /// Interleaved has one plane; planar has one plane per channel.
   AudioPacking packing = AudioPacking::Interleaved;
-  /// Channel order, limited to mono and stereo in this version.
+  /// Ordered speaker layout. Codecs and playback devices can support a subset of these layouts.
   AudioChannelLayout channel_layout = AudioChannelLayout::Stereo;
 
   /// @brief Derives the number of channels from channel_layout.
-  /// @return One for Mono, two for Stereo, or zero for an unrecognized layout value.
+  /// @return The number of speaker positions, or zero for an unrecognized layout value.
   [[nodiscard]] std::uint32_t ChannelCount() const noexcept;
+
+  /// @brief Speaker positions as a WAVE extensible mask, with channels ordered by ascending bit position.
+  /// @return Zero for an unrecognized layout value.
+  std::uint32_t SpeakerMask() const noexcept;
+
+  /// @brief Identifies a supported ordered layout from a WAVE extensible speaker mask.
+  /// @return The layout, or empty if the mask is unspecified or has no matching layout.
+  static std::optional<AudioChannelLayout> LayoutFromSpeakerMask(std::uint32_t mask) noexcept;
 
   /// @brief Derives the byte width of one channel sample from sample_format.
   /// @return Two for S16, four for F32, or zero for an unrecognized representation value.
@@ -106,10 +126,43 @@ enum class SubmitStatus {
   WouldBlock
 };
 
+/// @brief Coding of a media stream, independent of packet framing and platform support.
+enum class CodecId {
+  Unknown,  ///< No recognized coding.
+
+  H264,     ///< AVC coded pictures.
+  Hevc,     ///< High Efficiency Video Coding.
+  Vp8,      ///< VP8 coded pictures.
+  Vp9,      ///< VP9 coded pictures.
+  Av1,      ///< AV1 coded temporal units.
+  ProRes,   ///< Apple ProRes coded pictures. The sample entry identifies the profile.
+
+  Aac,      ///< Advanced Audio Coding.
+  Mp3,      ///< Complete MPEG Layer III frames.
+  Opus,     ///< Opus coded audio. Trim uses the 48 kHz decoded sample grid.
+  Vorbis,   ///< Vorbis I audio. The first packet after opening or seeking primes the overlap window.
+
+  Alac,     ///< Apple Lossless Audio Codec.
+  Flac,     ///< Complete native FLAC frames.
+
+  PcmU8,    ///< Unsigned eight-bit PCM.
+  PcmS16Le, ///< Signed 16-bit little-endian PCM.
+  PcmS24Le, ///< Signed packed 24-bit little-endian PCM.
+  PcmS32Le, ///< Signed 32-bit little-endian PCM.
+  PcmF32Le, ///< IEEE float 32-bit little-endian PCM.
+
+  PcmS16Be, ///< Signed 16-bit big-endian PCM.
+  PcmS24Be, ///< Signed packed 24-bit big-endian PCM.
+  PcmS32Be, ///< Signed 32-bit big-endian PCM.
+  PcmF32Be, ///< IEEE float 32-bit big-endian PCM.
+};
+
 /// @brief A complete compressed access unit with timing on the source's media timeline.
 ///
-/// Supply one raw AAC access unit or one complete length-prefixed AVC picture access unit per packet. Keep data
-/// address-stable and unchanged throughout TrySubmit(). BufferReference retains the backing owner, which may still
+/// Supply one complete codec packet, such as a raw AAC access unit, a length-prefixed AVC or HEVC access unit,
+/// a VP8 frame, a VP9 frame or superframe, or an AV1 temporal unit. Keep data address-stable and unchanged
+/// throughout TrySubmit().
+/// BufferReference retains the backing owner, which may still
 /// be mutable. Accepted packets are copied before TrySubmit() returns, so the caller can then reuse the source bytes.
 /// Keep a packet available for retry when submission returns SubmitStatus::WouldBlock.
 /// Supplied timing must fit in signed 64-bit microseconds after rescaling. A platform adapter may impose a smaller range.
@@ -123,14 +176,15 @@ struct EncodedPacket {
   /// Nonempty access-unit bytes in the representation selected by the codec configuration.
   BufferReference data;
   /// Required presentation timestamp with a positive timescale. Negative preroll is allowed.
-  /// AVC packets can arrive with reordered presentation timestamps.
+  /// Video packets can arrive with reordered presentation timestamps.
   MediaTimestamp pts;
   /// Optional decode timestamp on the same timeline. Submit packets in decode order whether or not DTS is present.
   std::optional<MediaTimestamp> dts;
   /// Optional nonnegative duration with a positive timescale. An absent duration and a zero duration are distinct.
   std::optional<MediaTimestamp> duration;
-  /// Marks a random-access unit. The first AVC packet after Create() or Reset() must contain an IDR and set this flag.
-  /// AudioEncoder output always sets this flag; VideoEncoder derives it from actual IDR syntax.
+  /// Marks a random-access unit. Set it on the first video packet after Create() or Reset() and supply an
+  /// IDR, VP8/VP9/AV1 key frame, or an independently decodable ProRes frame.
+  /// AudioEncoder and ProRes output always set this flag. H.264 and HEVC output set it on IDR pictures.
   bool key_frame = false;
 };
 
@@ -169,14 +223,32 @@ struct AudioFrame {
   [[nodiscard]] bool Validate() const noexcept;
 };
 
-/// @brief Supported 8-bit CPU YUV layouts with 4:2:0 chroma subsampling.
+/// @brief Pixel layout of a video frame.
 ///
-/// Luma uses the coded width and height. Chroma uses half each coded dimension, rounded up.
+/// Luma uses the coded width and height. Chroma uses half the coded width, rounded up. Its height is
+/// half the coded height, rounded up, for 4:2:0, and the full coded height for P210.
 enum class VideoPixelFormat {
   /// Three planes in Y, U, V order, with one byte per sample in each plane.
   I420,
   /// A Y plane followed by a chroma plane containing consecutive U, V byte pairs.
-  NV12
+  NV12,
+  /// Two planes with the same component order as NV12. Each component occupies a little-endian 16-bit word
+  /// with its ten-bit value in the most significant bits.
+  P010,
+  /// A platform image whose pixel layout is opaque to the caller.
+  Opaque,
+  /// Two planes in the same word layout as P010, with one U, V pair per two luma samples on every row.
+  P210,
+  /// Packed 4:4:4:4 pixels. Full-range alpha and video-range Y, U, V are four little-endian 16-bit words.
+  Ayuv16
+};
+
+/// @brief Selects the storage used to exchange uncompressed video with a codec.
+enum class VideoStorage {
+  /// CPU-readable YUV planes.
+  Cpu,
+  /// A retained, GPU-accessible platform image. Probe the requested codec and layout.
+  Platform
 };
 
 /// @brief Color primaries describing the coded samples.
@@ -258,7 +330,7 @@ struct VideoRectangle {
   bool operator==(const VideoRectangle&) const = default;
 };
 
-/// @brief Coded CPU image geometry, storage layout, and presentation metadata.
+/// @brief Coded image geometry, pixel layout, and presentation metadata.
 ///
 /// Size the planes using the coded dimensions, then use visible, pixel aspect ratio, and rotation for display.
 /// Unavailable color metadata remains Unknown so the consumer can choose its own fallback.
@@ -307,20 +379,33 @@ struct VideoPlane {
   BufferReference data;
   /// Positive byte distance between starts of adjacent rows, including any row padding.
   std::size_t row_stride = 0;
-  /// Positive byte distance between adjacent samples in a row. At least one byte for a single-component
-  /// sample, or at least two bytes for the U, V pair in the NV12 chroma plane.
+  /// Positive byte distance between adjacent samples in a row. It must cover all bytes of the sample,
+  /// including both components in a semiplanar chroma plane.
   std::size_t pixel_stride = 0;
 };
 
-/// @brief A retained CPU video image and its timing on the presentation timeline.
+/// @brief A retained video image and its timing on the presentation timeline.
 ///
 /// Decoder output owns immutable plane bytes that survive Reset(), Close(), and cleanup completion. A copy,
 /// retained plane, or slice holds the frame's output reservation across resets until the last reference is released.
 /// For application-provided planes, keep their storage stable and synchronize writes with readers.
-/// VideoEncoder copies active samples on Accepted; the frame must match VideoEncoderConfig::input and use strictly
-/// increasing PTS. A supplied encoder-input duration must be positive and representable after microsecond rounding.
+/// Platform output retains an immutable image and its reservation through the last frame copy. Keep a frame copy
+/// until all GPU reads from the image have completed. VideoEncoder copies CPU pixels and retains platform images
+/// on Accepted. The frame must match VideoEncoderConfig::input and use increasing PTS.
 /// @see VideoFormat, VideoPlane, BufferReference, VideoEncoder::TrySubmit()
 struct VideoFrame {
+  /// Creates an empty frame for a caller to fill with CPU planes and metadata.
+  VideoFrame() = default;
+
+  /// @brief Creates a CPU frame from caller-provided metadata and plane references.
+  /// @param format Coded geometry and presentation metadata for the planes.
+  /// @param pts Presentation timestamp on the media timeline.
+  /// @param duration Optional display duration.
+  /// @param planes Pixel planes whose storage is retained through their buffer references.
+  /// Call Validate() before submitting the frame.
+  VideoFrame(VideoFormat format, MediaTimestamp pts, std::optional<MediaTimestamp> duration,
+      std::vector<VideoPlane> planes);
+
   /// Complete coded geometry and presentation metadata for these pixels.
   VideoFormat format;
   /// Required presentation timestamp with a positive timescale. Decoder output preserves the associated packet's
@@ -330,16 +415,23 @@ struct VideoFrame {
   /// precedence over platform duration. An empty value means duration is unknown. VideoEncoder requires a positive
   /// duration when supplied and restores it on the corresponding encoded packet.
   std::optional<MediaTimestamp> duration;
-  /// Y, U, V planes for I420. For NV12, a Y plane followed by one interleaved U/V plane.
-  /// Plane extents are based on the coded image.
+  /// Y, U, V planes for I420. NV12, P010, and P210 have a Y plane followed by one interleaved U/V plane.
+  /// Plane extents are based on the coded image. Empty for platform images.
   std::vector<VideoPlane> planes;
 
-  /// @brief Checks metadata, timing, and plane coverage for the full coded image.
+  /// Returns the storage kind. Use Validate() to check the frame's format, timing, and image.
+  VideoStorage Storage() const noexcept { return platform_storage_ ? VideoStorage::Platform : VideoStorage::Cpu; }
+
+  /// @brief Checks metadata, timing, and storage coverage for the full coded image.
   ///
-  /// The luma plane covers the coded dimensions. Each chroma dimension is half its coded dimension rounded up.
+  /// The luma plane covers the coded dimensions. Chroma follows the dimensions in VideoPixelFormat.
   /// Each row must fit its samples and each range must cover the last sample without size or offset overflow.
-  /// @return True if the format and timestamps are valid and the plane count, strides, and sizes fit the layout.
+  /// @return True if format and timing are valid and the CPU planes or platform image fit the coded layout.
   [[nodiscard]] bool Validate() const noexcept;
+
+private:
+  friend struct detail::VideoFrameAccess;
+  std::shared_ptr<const detail::PlatformVideoStorage> platform_storage_;
 };
 
 } // namespace huxerui::media

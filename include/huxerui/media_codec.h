@@ -1,23 +1,30 @@
 #pragma once
 
 /// @file
-/// @brief Headless, bounded, asynchronous AAC-LC/H.264 encoding and decoding.
+/// @brief Headless, bounded, asynchronous audio and video encoding and decoding.
 ///
 /// Include <huxerui/media_codec.h> and link HuxerUI::Media. Use these sessions directly from headless code.
 /// Decoders accept initialization data and complete compressed access units in decode order, then emit format
-/// events and retained CPU frames. The audio encoder accepts contiguous PCM and emits AAC configuration, retained
-/// raw access units, and sample accounting. The video encoder accepts CPU YUV pictures and emits AVC configuration
-/// and retained access units in decode order. A successful drain ends with one EndOfStream event.
+/// events and retained frames. The audio encoder accepts contiguous PCM and emits AAC configuration, retained raw
+/// access units, and sample accounting. The video encoder accepts CPU YUV frames or supported platform images.
+/// It emits codec configuration and retained access units in decode order. A successful drain ends with one EndOfStream event.
+/// Platform video frames can be published as HuxerUI textures.
 
 #include <functional>
 #include <memory>
 #include <string>
 #include <variant>
 #include <huxerui/media_format.h>
+#include <huxerui/paint.h>
+
+namespace huxerui {
+class ExternalTexture;
+}
 
 namespace huxerui::media {
 namespace detail {
 template<class Output> class DecoderState;
+struct VideoDecoderAccess;
 class AudioEncoderState;
 class VideoEncoderState;
 }
@@ -61,22 +68,24 @@ template<class T> using CodecResult = Result<T, CodecError>;
 
 /// @brief Limits on retained input and output reservations for one session.
 ///
-/// Input capacity counts copied compressed packets for decoding or PCM/CPU video frames for encoding, including bytes still
-/// retained by an adapter. It becomes available when the last owner releases the copied storage. Output capacity is
+/// Input capacity counts compressed packets for decoding and PCM or video frames for encoding, including storage still
+/// retained by an adapter. It becomes available when the last owner releases the storage. Output capacity is
 /// reserved before platform conversion and covers in-flight, reordered, queued, and consumer-held frames or packets.
-/// Retaining a plane or slice keeps the entire originating output reservation, including across Reset(). Release
-/// retained output to let pending input advance when the output pool is full.
+/// Retaining a plane, slice, or platform frame keeps the entire originating output reservation across Reset().
+/// Release retained output to let pending input advance when the output pool is full.
 ///
 /// Decoders require at least two input slots and a positive input byte limit. Audio decoding requires four output
-/// slots sized for 1024 samples per channel. Video requires 34 output slots sized for the coded bounds and 4:2:0 planes.
-/// Count one byte per coded luma sample and two bytes per subsampled chroma position for each video slot.
+/// slots sized for the largest access unit of the configured codec. Video requires 34 output slots sized for the coded bounds.
+/// Charge each video slot by its coded layout. I420 and NV12 use one byte per luma sample and two bytes per
+/// chroma position. P010 and P210 double the component width, and P210 has a chroma row for every luma row.
+/// Opaque reserves four bytes per coded pixel.
 /// Both output limits must accommodate the required slots. Platform codec and adapter scratch allocations are separate.
 /// AudioEncoderConfig and VideoEncoderConfig specify their respective input and compressed output minimums.
 /// @see AudioDecoderConfig::limits, VideoDecoderConfig::limits, AudioEncoderConfig::limits, VideoEncoderConfig::limits
 struct QueueLimits {
-  /// Maximum number of copied input packets or uncompressed frames still retained. Defaults to 48.
+  /// Maximum number of input packets or uncompressed frames still retained. Defaults to 48.
   std::size_t input_items = 48;
-  /// Maximum total retained input bytes. A larger single packet, PCM frame, or CPU picture is rejected. Defaults to 8 MiB.
+  /// Maximum total retained input bytes. A larger single packet or frame is rejected. Defaults to 8 MiB.
   std::size_t input_bytes = 8 * 1024 * 1024;
   /// Maximum number of output frame or packet reservations. Defaults to 48, subject to output_bytes.
   std::size_t output_items = 48;
@@ -87,15 +96,20 @@ struct QueueLimits {
   std::size_t output_bytes = 192 * 1024 * 1024;
 };
 
-/// @brief Configuration for decoding raw AAC-LC access units to CPU PCM.
+/// @brief Configuration for decoding complete compressed audio access units to CPU PCM.
 ///
-/// Supply AAC-LC with 1024 samples per channel per access unit and a mono or stereo layout. The decoder uses
-/// the stream's sample rate and channel layout. Choose PCM packing and sample representation in output.
+/// The decoder preserves the stream's layout and sample rate. FLAC, Vorbis, and Opus with mapping family one
+/// support ordered 5.1 and 7.1 PCM where the selected backend supports the configuration. Opus uses a 48 kHz clock.
+/// Choose PCM packing and sample representation in output. Apply container trim and seek preroll to the
+/// decoded timeline. Use Probe() to check the selected codec and stream configuration on the current platform.
 /// @see AudioDecoder::Create(), AudioDecoder::Probe()
 struct AudioDecoderConfig {
-  /// Two-byte MPEG-4 AudioSpecificConfig for the raw AAC-LC access units supplied to TrySubmit().
+  /// Two-byte AudioSpecificConfig for AAC-LC, 24-byte ALACSpecificConfig for ALAC, OpusHead for Opus,
+  /// the 34-byte STREAMINFO payload for FLAC, or the Xiph-laced Matroska `A_VORBIS` headers for Vorbis.
+  /// Leave empty for MPEG Layer III, whose complete frames carry their own configuration.
   Bytes initialization_data;
-  /// Requested PCM format. Set the sample rate and channel layout to match initialization_data.
+  /// Requested PCM format. Set the sample rate and channel layout to match the compressed stream.
+  /// For multichannel audio, use the demuxed track's speaker mask to choose the layout.
   /// S16 and F32 are available with either interleaved or planar packing, subject to backend support.
   AudioFormat output;
   /// Retained input and output bounds. See QueueLimits for the audio minimum and byte accounting.
@@ -112,33 +126,57 @@ struct AudioDecoderConfig {
   /// any decoding error. Platform work that cannot safely be retired leaves it pending.
   /// Retained CPU frames remain readable and do not delay completion. The callback must return promptly and not throw.
   std::function<void(CodecResult<void>)> cleanup_completed;
+  /// Coding of the configuration and access units. Use Aac, Alac, Opus, Flac, Mp3, or Vorbis.
+  /// A fresh or reset Vorbis decoder consumes one packet to prime synthesis before producing PCM.
+  /// Mono and stereo ALAC decoding is available on macOS and iOS. Probe() checks the concrete configuration.
+  CodecId codec = CodecId::Aac;
 };
 
-/// @brief Configuration for decoding length-prefixed H.264 access units to CPU YUV.
+/// @brief Configuration for decoding video packets to retained frames.
 ///
-/// The initial subset is progressive 8-bit 4:2:0 Baseline, Main, and High profiles, with at most 16 reference
-/// pictures and continuous frame numbering. Probe the concrete configuration for platform support.
+/// AVC supports Baseline, Main, and High profiles with at most 16 reference pictures and continuous frame
+/// numbering. HEVC supports single-layer Main and Main10 4:2:0. VP8 and VP9 profile 0 produce eight-bit 4:2:0.
+/// AV1 supports single-spatial-layer Main, eight- or ten-bit SDR 4:2:0, with CPU output. On macOS, progressive ProRes 422
+/// Proxy, LT, 422, and HQ decode to CPU 4:2:0 or to P210 for ten-bit 4:2:2. ProRes 4444 and 4444 XQ can
+/// also return packed Ayuv16 with full-range alpha. On iOS, supported ProRes 422 configurations decode to CPU 4:2:0.
+/// Probe the concrete configuration for platform support, storage, and pixel layout. A fresh or reset session
+/// requires a marked random-access packet, such as an AVC/HEVC IDR or an independently decodable ProRes frame.
 /// @see VideoDecoder::Create(), VideoDecoder::Probe()
 struct VideoDecoderConfig {
-  /// AVCDecoderConfigurationRecord (avcC) of at most 64 KiB. Include SPS and PPS data and a NAL length field
-  /// size of 1, 2, or 4 bytes. Every submitted picture must use that length prefix size.
+  /// Decoder configuration of at most 64 KiB. Supply avcC with SPS/PPS for AVC or hvcC with complete VPS/SPS/PPS for HEVC.
+  /// AVC and HEVC pictures use the configuration's NAL length field size of 1, 2, or 4 bytes.
+  /// VP8 leaves this empty. VP9 profile 0 accepts an empty configuration or Matroska/WebM codec feature metadata.
+  /// For AV1, supply the AV1CodecConfigurationRecord from av1C or Matroska/WebM CodecPrivate.
+  /// Leave empty for ProRes. Each packet carries its own frame header.
   Bytes initialization_data;
   /// Maximum coded luma width in pixels, in [1, 8192]. The backend can impose smaller limits.
   /// Together with height, configures the codec and sizes output reservations. Use a new session for larger bounds.
+  /// For ProRes, provide the exact coded width and height.
   std::uint32_t width = 0;
   /// Maximum coded luma height in pixels, in [1, 8192], subject to the platform limit described for width.
   std::uint32_t height = 0;
-  /// Requested I420 or NV12 CPU layout. An unavailable layout produces an error.
+  /// Requested pixel layout. Use I420 or NV12 for eight-bit CPU output and P010 for ten-bit 4:2:0 CPU output.
+  /// AV1 uses NV12 or I420 for Main 8 and P010 for Main 10. macOS ProRes supports P210 for 4:2:2 and Ayuv16 for 4:4:4:4.
+  /// SDR output with platform storage uses NV12 on macOS, iOS, and Windows, and Opaque on Android and Web.
   VideoPixelFormat output = VideoPixelFormat::NV12;
   /// Retained input and output bounds. See QueueLimits for the video minimum and byte accounting.
   QueueLimits limits;
   /// Optional readiness callback with the delivery, capture, and execution contract of AudioDecoderConfig::wakeup.
   std::function<void()> wakeup;
   /// Optional teardown callback with the resource and lifetime contract of AudioDecoderConfig::cleanup_completed.
+  /// Returned platform frames may retain their retired image pool independently of this callback.
   std::function<void(CodecResult<void>)> cleanup_completed;
+  /// Coding of the supplied configuration and packets. Supports H264, Hevc, Vp8, Vp9, Av1, and ProRes.
+  /// QueryCapabilities() describes H.264. Use Probe() to check other concrete configurations.
+  CodecId codec = CodecId::H264;
+  /// Selects the returned frame storage. Platform storage requires a compatible codec on macOS, iOS, Android,
+  /// Windows, or Web. On Web, create, use, and release a platform decoder and its frames on the browser main thread.
+  VideoStorage output_storage = VideoStorage::Cpu;
+  /// MOV sample entry from the ProRes track's description. An empty entry selects standard 422 (apcn).
+  std::string prores_sample_entry;
 };
 
-/// @brief H.264 profiles described by the CPU video codec APIs.
+/// @brief H.264 profiles described by the video codec APIs.
 enum class H264Profile {
   /// Baseline or Constrained Baseline, without B pictures.
   Baseline,
@@ -191,7 +229,7 @@ struct CodecUIntRange {
 struct CodecAudioLimits {
   /// Sample-rate bounds in samples per second per channel, when known.
   std::optional<CodecUIntRange> sample_rate;
-  /// Channel-count bounds, when known. The library currently admits mono and stereo only.
+  /// Channel-count bounds, when known. See the candidate layouts for supported channel configurations.
   std::optional<CodecUIntRange> channels;
   /// Average bitrate bounds in bits per second, when known.
   std::optional<CodecUIntRange> bitrate;
@@ -216,7 +254,7 @@ struct CodecVideoLimits {
   std::optional<CodecUIntRange> bitrate;
 };
 
-/// @brief Discovery snapshot for the current AAC-LC decoder adapter.
+/// @brief Discovery snapshot for an audio codec on the current adapter.
 ///
 /// Availability describes discovery of a suitable component, not successful decoding or a resource reservation.
 /// Library limits and platform limits are separate: an absent platform bound must not be replaced by a library
@@ -236,7 +274,7 @@ struct AudioDecoderCapabilities {
   std::vector<CodecCapability<AudioPacking>> packings;
   /// Candidate channel layouts; decoding preserves the stream's channel layout.
   std::vector<CodecCapability<AudioChannelLayout>> channel_layouts;
-  /// Candidate AAC sample rates; decoding preserves the stream's rate.
+  /// Candidate PCM sample rates; Opus uses 48 kHz.
   std::vector<CodecCapability<std::uint32_t>> sample_rates;
   /// Fixed bounds imposed by this library.
   CodecAudioLimits library_limits;
@@ -328,31 +366,33 @@ struct VideoEncoderCapabilities {
   CodecVideoLimits platform_limits;
 };
 
-/// @brief Fixed configuration for encoding CPU I420 or NV12 frames to H.264 access units.
+/// @brief Fixed configuration for encoding video frames to H.264, HEVC, AV1, or ProRes.
 ///
 /// Supply even dimensions in [2, 8192], a full visible rectangle, square pixels, no rotation, and SDR color facts.
-/// Every submitted frame must match input; plane strides may differ. No scaling or color-space conversion occurs.
-/// Platform limits may be smaller. Probe the concrete profile, dimensions, rate, and B-picture policy.
+/// Every submitted frame must match input. CPU plane strides may differ. CPU H.264 and HEVC Main take I420 or NV12.
+/// CPU HEVC Main10 and AV1 Main 10 take P010. AV1 Main 8 takes NV12 or I420. On macOS, ProRes 422
+/// takes CPU P210 and ProRes 4444 takes CPU Ayuv16. Both ProRes layouts use video-range YUV.
+/// Probe the concrete codec, storage, layout, dimensions, rate, and B-picture policy.
 /// @see VideoEncoder::Create(), VideoEncoder::Probe(), VideoEncodeFormat
 struct VideoEncoderConfig {
-  /// Required CPU geometry, I420/NV12 layout, and color metadata. The default unset VideoFormat is invalid.
+  /// Required geometry, pixel layout, and SDR color metadata. The default unset VideoFormat is invalid.
   VideoFormat input;
   /// Positive numerator of the expected frame rate. This guides rate control; input PTS remains authoritative.
   std::uint32_t frame_rate_numerator = 30;
   /// Positive denominator; 30000/1001 represents approximately 29.97 frames/second. The ratio cannot exceed 240 fps.
   std::uint32_t frame_rate_denominator = 1;
-  /// Positive target average bits per second, at most INT32_MAX. This is not a per-packet size guarantee.
+  /// Target average bitrate for H.264, HEVC, and AV1, in bits per second in [1, INT32_MAX]. The encoder may adjust it.
   std::uint32_t bitrate = 4'000'000;
-  /// Requested stream profile. An unavailable profile is rejected rather than silently downgraded.
+  /// Requested H.264 profile. HEVC and AV1 derive the profile or depth from input.pixel_format.
   H264Profile profile = H264Profile::High;
-  /// Target distance in input pictures between random-access pictures, in [1, INT32_MAX]. Platforms may insert them earlier.
+  /// H.264, HEVC, and AV1 target distance between random-access pictures, in [1, INT32_MAX]. Encoders may insert them earlier.
   /// This is a rate-control request, not an exact frame boundary guarantee.
   std::uint32_t key_frame_interval = 60;
   /// Zero forbids B pictures; a positive value up to 16 bounds consecutive B pictures without requiring their use.
   /// An empty value permits platform selection within the bounded processing window. Baseline rejects positive values.
-  /// Platforms that cannot enforce a requested numeric bound return Unsupported.
+  /// Platforms that cannot enforce a requested numeric bound return Unsupported. AV1 and ProRes accept zero or an empty value.
   std::optional<std::uint32_t> max_b_frames = 0;
-  /// Hard bound in [1, INT32_MAX] on one access unit after normalization to four-byte NAL lengths. Defaults to 4 MiB.
+  /// Hard bound in [1, INT32_MAX] on one output packet, after NAL normalization for H.264/HEVC. Defaults to 4 MiB.
   /// Output storage is reserved before submission, then reduced to the actual packet size. Oversize output fails.
   std::size_t max_packet_bytes = 4 * 1024 * 1024;
   /// Maximum copied input and retained output. Input must fit one packed frame. Output needs at least two full
@@ -370,12 +410,22 @@ struct VideoEncoderConfig {
   /// is separate from an encoding failure; unsafe outstanding platform work leaves completion pending.
   /// Return promptly without throwing or waiting. Use owned or weak captures that survive retirement.
   std::function<void(CodecResult<void>)> cleanup_completed;
+  /// CodecId::H264, CodecId::Hevc, CodecId::Av1, or CodecId::ProRes. Defaults to H.264.
+  CodecId codec = CodecId::H264;
+  /// Selects submitted frame storage. Platform SDR input takes NV12 on macOS, iOS, and Windows, and Opaque on Android
+  /// and Web. Create, use, and release Web platform encoders and their input frames on the browser main thread.
+  /// Check the complete configuration with Probe().
+  VideoStorage input_storage = VideoStorage::Cpu;
+  /// ProRes MOV sample entry. Use apco, apcs, apcn, or apch for 422, and ap4h or ap4x for 4444.
+  /// An empty entry selects standard 422 (apcn). Leave empty for the other codecs.
+  std::string prores_sample_entry;
 };
 
-/// @brief H.264 configuration emitted before its dependent access units.
+/// @brief Video configuration emitted before its dependent access units.
 ///
-/// Coded bounds may include macroblock padding beyond visible; use these bounds when configuring VideoDecoder.
-/// Coded geometry, crop, profile, and requested color signaling are validated against the configuration.
+/// Coded bounds may include padding beyond visible. Use these bounds when configuring VideoDecoder.
+/// For H.264 and HEVC the configuration record carries the stream profile, bit depth, and any color signaling.
+/// H.264 encoding validates any explicitly requested color signaling against the emitted configuration.
 /// Initialization data carries the platform-selected level; there is no separate level request in this API.
 /// @see VideoEncodeOutput, VideoDecoderConfig
 struct VideoEncodeFormat {
@@ -385,30 +435,39 @@ struct VideoEncodeFormat {
   std::uint32_t height = 0;
   /// Visible input picture within the coded bounds.
   VideoRectangle visible;
-  /// AVCDecoderConfigurationRecord of at most 64 KiB, containing SPS/PPS and a four-byte NAL length size.
+  /// AVCDecoderConfigurationRecord or HEVCDecoderConfigurationRecord of at most 64 KiB.
+  /// AVC and HEVC use out-of-band parameter sets and four-byte NAL lengths. AV1 emits an AV1CodecConfigurationRecord.
+  /// ProRes emits an empty record.
   Bytes initialization_data;
-  /// @brief Compares coded bounds, visible rectangle, and initialization data.
+  /// Codec used by the configuration record and following access units.
+  CodecId codec = CodecId::H264;
+  /// MOV sample entry for ProRes output. Empty for other codecs.
+  std::string sample_entry;
+  /// @brief Compares all stored video format fields.
   /// @return True when all stored fields match.
   bool operator==(const VideoEncodeFormat&) const = default;
 };
 
-/// @brief Configuration for encoding interleaved S16 PCM to raw AAC-LC access units.
+/// @brief Configuration for encoding interleaved PCM to AAC-LC, FLAC, or MP3 packets.
 ///
-/// Supports mono or stereo at 44100 or 48000 Hz. Input is encoded at the configured rate and channel layout without
-/// resampling or channel mixing. The output contains one raw AAC-LC access unit per packet, with initialization
-/// data delivered separately. Probe the concrete configuration for platform codec and bitrate support.
+/// Input retains its sample rate and channel layout. Output contains complete codec packets and a separate
+/// stream description. Probe the concrete configuration before creating a session.
 /// @see AudioEncoder::Create(), AudioEncoder::Probe(), AudioEncodeFormat
 struct AudioEncoderConfig {
-  /// Required PCM format. Set a supported sample rate, S16 representation, interleaved packing, and mono/stereo
-  /// layout. Every submitted frame must match all four fields. The default AudioFormat is not a valid encoder input.
+  /// Required interleaved PCM format. AAC-LC uses S16 mono/stereo at 44100 or 48000 Hz.
+  /// MP3 uses S16 mono/stereo at 32000, 44100, or 48000 Hz. FLAC supports the defined speaker layouts
+  /// from 8000 to 192000 Hz within the FLAC Streamable Subset. Rates above 65535 Hz must be multiples of 10 Hz.
+  /// FLAC encodes S16 as 16-bit PCM or rounds finite F32 samples to signed 24-bit PCM with saturation at
+  /// the endpoints. Every submitted frame must match this format.
   AudioFormat input;
-  /// Positive target bits per second, up to INT32_MAX. Defaults to 128000. An unsupported platform target is rejected;
-  /// the encoder does not silently replace it. This is a bitrate target rather than an exact size for each packet.
+  /// Target bits per second for AAC-LC, or a supported MPEG-1 Layer III CBR bitrate for MP3.
+  /// Defaults to 128000. FLAC ignores this value.
   std::uint32_t bitrate = 128000;
   /// Bounds on copied PCM and compressed output. Input needs one slot and one sample frame of bytes.
   /// Output needs at least 16 slots and 1 MiB. Each pending packet reserves 64 KiB before platform work,
   /// including encoder delay and drain output; returned packets retain only their actual byte charge.
-  /// A separate PCM assembly buffer holds at most 1024 samples per channel. Platform scratch is bounded separately.
+  /// A separate PCM assembly buffer holds 1024 samples per channel for AAC-LC and FLAC, or 1152 for MP3.
+  /// Backend scratch is bounded separately.
   /// Defaults are 48 input slots, 256 KiB copied PCM, 48 output slots, and 3 MiB compressed output reservations.
   /// Held output shares the same pool across resets. See QueueLimits for retained-storage accounting.
   QueueLimits limits{48, 256 * 1024, 48, 3 * 1024 * 1024};
@@ -424,23 +483,27 @@ struct AudioEncoderConfig {
   /// any encoding error. Platform work that cannot safely be retired leaves it pending.
   /// Retained encoded packets remain readable and do not delay completion. Return promptly without throwing.
   std::function<void(CodecResult<void>)> cleanup_completed;
+  /// Codec for the output access units. Defaults to AAC-LC. FLAC and MP3 require their optional encoder backends.
+  CodecId codec = CodecId::Aac;
 };
 
-/// @brief Stream description preceding the first raw AAC packet, including after Reset().
+/// @brief Stream description preceding the first encoded audio packet, including after Reset().
 ///
 /// The configuration remains fixed for one stream. Supply initialization_data to AudioDecoderConfig when decoding
-/// the emitted packets. Container framing such as ADTS or MP4 is supplied by the application, not the encoder.
+/// the emitted packets. Use MediaMuxer to add file headers, tags, and seek information.
 /// @see AudioEncodeOutput, AudioEncoderConfig, AudioDecoderConfig
 struct AudioEncodeFormat {
   /// Encoded sample rate, equal to the configured PCM rate.
   std::uint32_t sample_rate = 0;
   /// Encoded speaker layout, equal to the configured PCM layout.
   AudioChannelLayout channel_layout = AudioChannelLayout::Stereo;
-  /// Two-byte MPEG-4 AudioSpecificConfig for AAC-LC with 1024 samples per access unit.
+  /// Two-byte AudioSpecificConfig for AAC-LC, the 34-byte STREAMINFO payload for FLAC, or empty for MP3.
   Bytes initialization_data;
+  /// Codec of the initialization data and following packets.
+  CodecId codec = CodecId::Aac;
 
-  /// @brief Compares the sample rate, channel layout, and initialization bytes.
-  /// @return True if all three fields are equal, otherwise false.
+  /// @brief Compares the codec, sample rate, channel layout, and initialization bytes.
+  /// @return True if all fields are equal.
   bool operator==(const AudioEncodeFormat&) const = default;
 };
 
@@ -495,7 +558,7 @@ using VideoDecodeOutput = std::variant<VideoFormat, VideoFrame, EndOfStream>;
 /// @see AudioEncoder::TryRead(), AudioEncodeSummary
 using AudioEncodeOutput = std::variant<AudioEncodeFormat, EncodedPacket, AudioEncodeSummary, EndOfStream>;
 
-/// @brief A video configuration, retained H.264 access unit, or successful end of the stream.
+/// @brief A video configuration, retained coded access unit, or successful end of the stream.
 ///
 /// Format precedes dependent packets, including after Reset(). Each packet represents one input picture and uses
 /// four-byte big-endian NAL lengths. Packets are emitted in decode order; PTS may move backwards with B pictures.
@@ -503,7 +566,7 @@ using AudioEncodeOutput = std::variant<AudioEncodeFormat, EncodedPacket, AudioEn
 /// @see VideoEncoder::TryRead(), VideoEncodeFormat
 using VideoEncodeOutput = std::variant<VideoEncodeFormat, EncodedPacket, EndOfStream>;
 
-/// @brief Move-only AAC-LC decoder with bounded queues and independently retained CPU output.
+/// @brief Move-only AAC-LC, ALAC, Opus, FLAC, or MP3 decoder with bounded queues and retained PCM output.
 ///
 /// The returned handle owns the session. On desktop and mobile platforms, queue and control calls may run concurrently on a live
 /// handle. On Web, use the JavaScript event loop that created the session. Move or destroy a handle only after its
@@ -546,6 +609,12 @@ public:
   /// @see AudioDecoderCapabilities, Probe(), CodecSupport
   static void QueryCapabilities(std::function<void(CodecResult<AudioDecoderCapabilities>)> completion);
 
+  /// @brief Checks for a decoder using a representative configuration of the requested audio codec.
+  /// @param codec Aac, Opus, Flac, or Mp3. Aac uses the platform discovery query above.
+  /// @param completion Optional callback with the delivery and lifetime contract of the AAC query above.
+  /// A rejected reference configuration leaves availability unknown. Use Probe() for the actual stream and PCM format.
+  static void QueryCapabilities(CodecId codec, std::function<void(CodecResult<AudioDecoderCapabilities>)> completion);
+
   /// @brief Transfers ownership of the session and its callbacks. The source handle then behaves as closed.
   AudioDecoder(AudioDecoder&&) noexcept;
   /// @brief Retires the destination's previous session and takes ownership of the source session.
@@ -557,7 +626,7 @@ public:
   /// @brief Retires the session as in Close(). Internal state remains alive through asynchronous teardown.
   ~AudioDecoder();
 
-  /// @brief Queues one raw AAC access unit without waiting for platform decoding.
+  /// @brief Queues one complete audio access unit without waiting for platform decoding.
   /// @param packet Complete access unit with a nonempty payload and valid timing. Submit packets in decode order
   /// with nondecreasing PTS and keep the bytes unchanged until the call returns.
   /// @return Accepted after copying the packet. WouldBlock leaves it unconsumed while startup or reset is pending
@@ -621,22 +690,23 @@ private:
   std::shared_ptr<detail::DecoderState<AudioDecodeOutput>> state_;
 };
 
-/// @brief Move-only H.264 decoder with bounded queues and retained CPU YUV frames.
+/// @brief Move-only video decoder with bounded queues and retained video frames.
 ///
-/// Submit complete picture access units in decode order and begin each stream with a key-marked IDR. Output
-/// arrives in presentation order. The current 16-frame reordering window can hold frames until more input arrives
-/// or Finish() drains it. See AudioDecoder for the shared execution, callback, and handle ownership contract.
+/// Submit complete picture packets in decode order, starting with a key-marked random-access packet.
+/// Output arrives in presentation order. Backends that need a 16-frame reordering window can hold frames until more input
+/// arrives or Finish() drains it. Android MediaCodec publishes surface output in presentation order.
+/// See AudioDecoder for the shared execution, callback, and handle ownership contract.
 /// @see VideoDecoderConfig, VideoFrame, AudioDecoder
 class VideoDecoder final {
 public:
-  /// @brief Validates the AVC configuration and schedules platform initialization.
-  /// @param config avcC data, coded bounds, output layout, queue limits, and optional callbacks, copied for the session.
+  /// @brief Validates the video configuration and schedules platform initialization.
+  /// @param config Codec identifier, initialization data, coded bounds, layout, limits, and callbacks, copied for the session.
   /// @return An owning decoder handle on success. TrySubmit() can return WouldBlock while initialization is pending.
   /// A synchronous Failure returns a CodecError and schedules no callbacks.
   /// @see Probe(), TryRead(), VideoDecoderConfig::wakeup
   static CodecResult<VideoDecoder> Create(const VideoDecoderConfig& config);
 
-  /// @brief Tests platform initialization and release for the supplied AVC configuration asynchronously.
+  /// @brief Tests platform initialization and release for the supplied video configuration asynchronously.
   /// @param config Configuration to probe. The wakeup and cleanup_completed fields are ignored.
   /// @param completion Optional callback invoked once when the probe finishes, with success or a CodecError.
   /// On desktop and mobile platforms it is dispatched after the probe worker exits; on Web it runs on the owning event loop.
@@ -661,9 +731,14 @@ public:
   /// @brief Retires the session as in Close(). Internal state remains alive through asynchronous teardown.
   ~VideoDecoder();
 
-  /// @brief Queues one complete length-prefixed AVC picture access unit without waiting for platform decoding.
-  /// @param packet Access unit in decode order, with valid timing and NAL lengths matching initialization_data.
-  /// The first packet after creation or reset must contain an IDR and set key_frame. Keep bytes unchanged until return.
+  /// @brief Queues one complete picture packet without waiting for platform decoding.
+  /// @param packet Packet in decode order with valid timing. AVC and HEVC NAL lengths match initialization_data.
+  /// VP8 and VP9 packets may carry reference-only frames. VP9 superframes can contain up to one visible picture.
+  /// AV1 uses one temporal unit per packet with at most one visible picture. An AV1 key packet carries an
+  /// in-band sequence header before its first frame, a displayed key frame.
+  /// ProRes uses one complete frame, including the frame header, per packet.
+  /// The first packet after creation or reset must be a random-access packet and set key_frame.
+  /// Keep bytes unchanged until return.
   /// @return Accepted after copying the packet. WouldBlock leaves it unconsumed while startup or reset is pending
   /// or input capacity is exhausted. Failure reports packet rejection, InvalidState while draining or ended,
   /// Closed after retirement or on a moved-from handle, or the recorded operational error after fatal failure.
@@ -685,10 +760,11 @@ public:
   /// @see AudioDecoder::Finish()
   CodecResult<void> Finish();
 
-  /// @brief Discards pending input and output and schedules a fresh AVC stream with the same configuration.
+  /// @brief Discards pending input and output and schedules a fresh stream with the same video configuration.
   ///
   /// Previously returned frames retain storage and reservations. TrySubmit() returns WouldBlock until the new
-  /// stream is ready. Start it with a key-marked IDR. Use Create() to change coded bounds or initialization data.
+  /// stream is ready. Start it with a key-marked random-access packet as described in TrySubmit().
+  /// Use Create() to change coded bounds or initialization data.
   /// @return Success when the reset is accepted or already pending. InvalidState during startup or after a fatal
   /// error. Closed after retirement or on a moved-from handle.
   /// @see AudioDecoder::Reset()
@@ -703,11 +779,12 @@ public:
 private:
   explicit VideoDecoder(std::shared_ptr<detail::DecoderState<VideoDecodeOutput>> state);
   std::shared_ptr<detail::DecoderState<VideoDecodeOutput>> state_;
+  friend struct detail::VideoDecoderAccess;
 };
 
-/// @brief Move-only AAC-LC encoder with bounded queues and independently retained compressed output.
+/// @brief Move-only audio encoder with bounded queues and independently retained compressed output.
 ///
-/// Submit contiguous interleaved S16 PCM and drain raw access units through TryRead(). The returned handle owns
+/// Submit contiguous interleaved PCM and drain encoded packets through TryRead(). The returned handle owns
 /// the session. No Runtime, window, capture source, or playback device is required.
 ///
 /// On desktop and mobile platforms, queue and control calls may run concurrently on a live handle. On Web, use the JavaScript
@@ -763,7 +840,7 @@ public:
   /// @param frame Valid AudioFrame with the configured format and a positive sample count. Keep the used plane
   /// bytes unchanged until return. PTS is rounded to the configured sample grid, using MediaTimestamp::Rescale();
   /// every frame after the first must begin immediately after the preceding accepted frame on that grid.
-  /// Frames may contain any positive sample count that fits the input byte limit; they need not align to AAC units.
+  /// Frames may contain any positive sample count that fits the input byte limit.
   /// @return Accepted after copying the used PCM bytes. WouldBlock leaves the frame and timeline unconsumed while
   /// startup or reset is pending or copied-input capacity is exhausted. Failure reports invalid input, copy resource
   /// exhaustion, InvalidState while draining or ended, Closed after retirement or on a moved-from handle, or the
@@ -776,7 +853,8 @@ public:
   ///
   /// Format precedes its dependent packets. Packet PTS uses the configured sample grid on the accepted input
   /// timeline, including any platform preroll before input_start. DTS remains absent when the platform encoder does not
-  /// report it. Each packet has a 1024-sample duration and is key-marked.
+  /// report it. AAC-LC packets carry 1024 samples. FLAC packets carry up to 1024, including an unpadded final
+  /// block. MP3 packets carry 1152 samples and key_frame marks an independent bit-reservoir restart point.
   ///
   /// Returned packet bytes are immutable and remain readable across Reset(), Close(), and cleanup completion.
   /// Copies and arbitrary slices retain the entire originating packet reservation until the last reference is
@@ -790,8 +868,8 @@ public:
 
   /// @brief Seals input and starts an asynchronous drain of accepted PCM.
   ///
-  /// A partial final AAC input block is padded with silence. The sample summary excludes that fill from
-  /// input_samples and includes it in any known padding_samples. Read remaining packets, then one summary and one
+  /// A partial final AAC input block is padded with silence. MP3 reports the backend's delay and tail padding.
+  /// The sample summary counts accepted PCM separately from coded samples. Read remaining packets, then one summary and one
   /// EndOfStream. Held output can delay the drain until capacity is released. Further submissions return
   /// InvalidState while draining or ended. The session remains open for Reset().
   /// @return Success when the drain is requested, already pending, or complete. InvalidState during startup or
@@ -823,10 +901,10 @@ private:
   std::shared_ptr<detail::AudioEncoderState> state_;
 };
 
-/// @brief Move-only asynchronous H.264 encoder with bounded queues and independently retained packet bytes.
+/// @brief Move-only asynchronous H.264, HEVC, AV1, and ProRes encoder with bounded queues and retained packet bytes.
 ///
-/// Submit CPU I420/NV12 pictures and drain H.264 access units through TryRead(). The returned handle owns the
-/// session. No Runtime, window, texture, or capture device is required.
+/// Submit pictures matching the configured storage and layout and drain access units through TryRead().
+/// The codec owns its session and any platform input surface, independently of a Runtime or UI window.
 ///
 /// On desktop and mobile platforms, queue and control calls may run concurrently on a live handle. On Web, use the
 /// JavaScript event loop that created the session. Move or destroy a handle only after its concurrent callers have
@@ -877,13 +955,14 @@ public:
   /// @brief Retires the session as in Close(). Internal state remains alive through asynchronous teardown.
   ~VideoEncoder();
 
-  /// @brief Queues one CPU picture without waiting for platform encoding.
-  /// @param frame Valid VideoFrame matching VideoEncoderConfig::input. Keep the used plane bytes unchanged until
-  /// return. PTS must increase strictly in exact time and after microsecond rounding. Platform conversion and range
-  /// limits are checked separately.
+  /// @brief Queues one picture without waiting for platform encoding.
+  /// @param frame Valid VideoFrame matching the configured input geometry, layout, and storage. Keep CPU planes
+  /// stable through the call. For platform images, complete producer writes before submitting and keep the image
+  /// immutable while retained. PTS must increase strictly in exact time and after microsecond rounding.
+  /// Platform conversion and range limits are checked separately.
   /// Optional duration must be positive and representable when present. Variable frame intervals are allowed.
-  /// @return Accepted after copying active samples. WouldBlock leaves pixels and timing unconsumed while startup
-  /// or reset is pending or copied-input capacity is exhausted. Failure reports invalid input, copy resource
+  /// @return Accepted after copying CPU samples or retaining the platform image. WouldBlock leaves the frame unconsumed
+  /// while startup or reset is pending or input capacity is exhausted. Failure reports invalid input, resource
   /// exhaustion, InvalidState while draining or ended, Closed after retirement or on a moved-from handle, or the
   /// recorded operational error after fatal failure. Synchronous rejection leaves the session usable for valid
   /// input. Source planes can be reused as soon as Accepted returns.
@@ -892,9 +971,11 @@ public:
 
   /// @brief Removes the next output event without waiting for platform encoding.
   ///
-  /// Format precedes its dependent packets. Each packet contains one picture with four-byte NAL lengths and is
-  /// emitted in decode order; PTS may move backward with B pictures. The original input PTS and supplied duration
-  /// are restored to the corresponding picture. DTS uses reliable platform timing and remains absent when unavailable.
+  /// Format precedes its dependent packets. H.264 and HEVC packets contain one picture with four-byte NAL lengths
+  /// in decode order. Their PTS may move backward with B pictures and their DTS uses available platform timing.
+  /// ProRes packets contain one complete frame and AV1 packets contain one temporal unit. Both have increasing PTS
+  /// and matching DTS.
+  /// The original input PTS and supplied duration are restored to the corresponding picture.
   ///
   /// Returned packet bytes are immutable and remain readable across Reset(), Close(), and cleanup completion.
   /// Copies and arbitrary slices retain the entire originating packet reservation until the last reference is
@@ -909,7 +990,7 @@ public:
   /// @brief Requests a new random-access picture as soon as the platform can produce one.
   ///
   /// Repeated pending requests may coalesce. The request does not promise a particular input frame or fixed
-  /// response distance. Observe actual packet key_frame values to identify IDR pictures.
+  /// response distance. Observe packet key_frame values to identify random access. Every ProRes frame is independent.
   /// @return Success when accepted in the running phase. Other phases report InvalidState, the recorded operational
   /// error, or Closed. Platform rejection is subsequently reported through TryRead() and TrySubmit().
   /// @see EncodedPacket::key_frame, VideoEncoderConfig::key_frame_interval
@@ -929,8 +1010,8 @@ public:
   ///
   /// Discard takes effect on acceptance, including during a drain. Returned packets retain storage and reservations
   /// in the same output pool. TrySubmit() returns WouldBlock until platform recreation finishes; TryRead() returns
-  /// no stale events. The new stream starts with IDR and can use a different starting PTS. Use Create() to change
-  /// the input format, encoding controls, or queue limits.
+  /// no stale events. The new stream starts with a random-access picture and can use a different starting PTS.
+  /// Use Create() to change the input format, encoding controls, or queue limits.
   /// @return Success when reset is accepted or already pending. InvalidState during startup or after a fatal
   /// error. Closed after retirement or on a moved-from handle.
   /// @see Create(), VideoEncoderConfig
@@ -948,5 +1029,69 @@ private:
   explicit VideoEncoder(std::shared_ptr<detail::VideoEncoderState> state);
   std::shared_ptr<detail::VideoEncoderState> state_;
 };
+
+/// @brief Creates a HuxerUI texture containing one platform video frame.
+///
+/// The texture remains usable after the input frame is released and the decoder is reset or closed.
+/// macOS, iOS, Android, and Windows textures contain the full coded image. Use the frame's format to crop or rotate it
+/// for display. Web textures preserve the browser frame's visible rectangle and use its display dimensions as the
+/// texture's intrinsic size. The browser frame can include allocation padding beyond the configured coded dimensions.
+/// Use the VideoFrame for the media timestamp and any additional presentation metadata.
+///
+/// Include the SDK platform texture header to use the concrete macos::PixelBufferTexture,
+/// ios::PixelBufferTexture, android::GlTexture, windows::D3D11Texture, or web::VideoFrameTexture type.
+/// Apple and Web textures retain the source image and its decoder output credit. Android and Windows create a GPU
+/// snapshot in RGBA8 and BGRA8 respectively. Keep the texture alive through GPU use and treat the acquired pixels
+/// as read-only. Create, use, and release Web textures on the browser main thread.
+///
+/// @param frame Valid eight-bit SDR frame with VideoStorage::Platform. Producer writes must have completed.
+/// @return A texture with its frame published and further publication closed. InvalidArgument reports
+/// an invalid or CPU frame. Unsupported reports an unavailable backend or unsupported platform image.
+CodecResult<std::shared_ptr<ExternalTexture>> MakeExternalTexture(const VideoFrame& frame);
+
+/// @brief Physical output size and framing for a display-oriented video texture.
+struct VideoTextureOptions {
+  /// Positive output width in pixels, up to 8192 and subject to the backend limit.
+  std::uint32_t width = 0;
+  /// Positive output height in pixels, up to 8192 and subject to the backend limit.
+  std::uint32_t height = 0;
+  /// Contain centers the entire image over opaque black. Cover center-crops the image to fill the texture.
+  ImageFit fit = ImageFit::Contain;
+};
+
+/// @brief Creates an immutable texture with the requested physical dimensions.
+///
+/// Synchronously fits the frame's visible rectangle after applying pixel aspect ratio and display rotation.
+/// Matching platform images can be retained directly, including their decoder output reservation. The texture
+/// survives release of the input frame and decoder reset or close. Keep timing separately using frame.pts.
+/// Create, use, and release Web frames and textures on the browser main thread.
+/// @param frame Valid eight-bit SDR image with I420 or NV12 CPU planes or supported platform storage.
+/// @param options Target pixel dimensions and either ImageFit::Contain or ImageFit::Cover.
+/// @return The finished texture, InvalidArgument for invalid frame metadata or options, or Unsupported for an
+/// unsupported layout, color space, or platform image.
+CodecResult<std::shared_ptr<ExternalTexture>> MakeExternalTexture(const VideoFrame& frame, VideoTextureOptions options);
+
+/// @brief Retains one published SDK texture image as a platform VideoFrame.
+///
+/// Complete producer writes according to the SDK texture's publication contract. Serialize publication and acquisition
+/// to associate the intended image with its PTS. Later publications do not replace the returned frame. It retains the
+/// acquired image and texture ownership, including any attached decoder reservation. Keep the retained pixels immutable.
+/// Use the same frame for retries when VideoEncoder::TrySubmit() returns WouldBlock.
+///
+/// Supports SDR NV12 from macos::PixelBufferTexture, ios::PixelBufferTexture, and windows::D3D11Texture. Windows
+/// synchronously converts an opaque BGRA8 snapshot to NV12 on the encoder's graphics adapter and requires even
+/// dimensions. SDR Opaque is supported from android::GlTexture and web::VideoFrameTexture. On Web, acquire and
+/// release the frame on the browser main thread.
+/// @param texture Shared owner of an SDK texture with a completed publication.
+/// @param format Pixel geometry, layout, and color metadata for the image. Use physical pixels, independent of the
+/// texture's logical size. For Web, describe the visible image, excluding browser allocation padding.
+/// @param pts Presentation time on the media timeline, with a positive timescale.
+/// @param duration Optional positive presentation duration with a positive timescale.
+/// @return A retained frame with empty CPU planes. InvalidState indicates that the texture has not published a frame.
+/// InvalidArgument reports missing or inconsistent input. Unsupported reports an unavailable texture type or layout.
+/// ResourceExhausted reports allocation failure or a Windows snapshot that remained busy during acquisition.
+/// @see MakeExternalTexture(), VideoEncoder::TrySubmit(), VideoEncoderConfig::input_storage
+CodecResult<VideoFrame> MakeVideoFrame(std::shared_ptr<const ExternalTexture> texture, VideoFormat format,
+    MediaTimestamp pts, std::optional<MediaTimestamp> duration = std::nullopt);
 
 } // namespace huxerui::media

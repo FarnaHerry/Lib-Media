@@ -1,6 +1,11 @@
+#include "codec/av1.h"
 #include "codec/decoder/backend.h"
+#include "media_video_ios.h"
 #include "codec/decoder/copy.h"
+#include "codec/hevc.h"
+#include "container/container_io.h"
 
+#include <cmath>
 #include <deque>
 #include <mutex>
 
@@ -17,6 +22,11 @@ MediaTimestamp Timestamp(CMTime time) { return {time.value, static_cast<std::uin
 CMTime Timestamp(MediaTimestamp time) {
   const auto scaled = time.Rescale(1000000).value();
   return CMTimeMake(scaled.ticks, 1000000);
+}
+UInt32 LosslessSourceFlags(unsigned bits) {
+  return bits <= 16 ? kAppleLosslessFormatFlag_16BitSourceData :
+      bits <= 20 ? kAppleLosslessFormatFlag_20BitSourceData :
+      bits <= 24 ? kAppleLosslessFormatFlag_24BitSourceData : kAppleLosslessFormatFlag_32BitSourceData;
 }
 struct PixelMapping {
   CVPixelBufferRef image;
@@ -39,10 +49,54 @@ public:
       const auto channels = audio->output.ChannelCount();
       AudioStreamBasicDescription input{};
       input.mSampleRate = audio->output.sample_rate;
-      input.mFormatID = kAudioFormatMPEG4AAC;
-      input.mFormatFlags = kMPEG4Object_AAC_LC;
       input.mChannelsPerFrame = channels;
-      input.mFramesPerPacket = 1024;
+      audio_sample_limit_ = AudioSampleLimit(*audio).Value();
+      Bytes cookie;
+      switch (audio->codec) {
+        case CodecId::Aac: {
+          input.mFormatID = kAudioFormatMPEG4AAC;
+          input.mFormatFlags = kMPEG4Object_AAC_LC;
+          input.mFramesPerPacket = 1024;
+          const auto& asc = audio->initialization_data;
+          const std::uint8_t esds[]{3, 25, 0, 0, 0, 4, 17, 0x40, 0x15, 0, 0, 0,
+              0, 0, 0, 0, 0, 0, 0, 0, 5, 2, std::to_integer<std::uint8_t>(asc[0]),
+              std::to_integer<std::uint8_t>(asc[1]), 6, 1, 2};
+          const auto bytes = std::as_bytes(std::span(esds));
+          cookie.assign(bytes.begin(), bytes.end());
+          break;
+        }
+        case CodecId::Alac: {
+          const auto info = ParseAlac(audio->initialization_data, ContainerErrorCode::InvalidArgument);
+          input.mFormatID = kAudioFormatAppleLossless;
+          input.mFormatFlags = LosslessSourceFlags(info.bits);
+          input.mFramesPerPacket = info.frame_length;
+          cookie = audio->initialization_data;
+          break;
+        }
+        case CodecId::Opus:
+          input.mFormatID = kAudioFormatOpus;
+          audio_gain_ = std::pow(10.0f, Number<std::int16_t>(audio->initialization_data, 16, true) / 5120.0f);
+          break;
+        case CodecId::Flac: {
+          input.mFormatID = kAudioFormatFLAC;
+          const auto info = ParseFlacStreamInfo(audio->initialization_data, ContainerErrorCode::InvalidArgument);
+          input.mFormatFlags = LosslessSourceFlags(info.bits);
+          input.mFramesPerPacket = info.min_block == info.max_block ? info.max_block : 0;
+          Put(cookie, 50u);
+          Put(cookie, Tag("dfLa"));
+          Put(cookie, 0u);
+          Put(cookie, 0x80000022u);
+          Append(cookie, audio->initialization_data);
+          break;
+        }
+        case CodecId::Mp3:
+          input.mFormatID = kAudioFormatMPEGLayer3;
+          input.mFramesPerPacket = audio_sample_limit_;
+          mp3_.emplace(audio->output, audio_sample_limit_);
+          break;
+        default:
+          return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Unsupported AudioConverter codec"));
+      }
       AudioStreamBasicDescription output{};
       output.mSampleRate = input.mSampleRate;
       output.mFormatID = kAudioFormatLinearPCM;
@@ -56,43 +110,107 @@ public:
       output.mBytesPerPacket = output.mBytesPerFrame;
       auto status = AudioConverterNew(&input, &output, &audio_);
       if (status) return CodecResult<void>::Failure(AppleError(status, "AudioConverterNew failed"));
-      const auto asc = audio->initialization_data;
-      const std::uint8_t cookie[]{3, 25, 0, 0, 0, 4, 17, 0x40, 0x15, 0, 0, 0,
-          0, 0, 0, 0, 0, 0, 0, 0, 5, 2, std::to_integer<std::uint8_t>(asc[0]),
-          std::to_integer<std::uint8_t>(asc[1]), 6, 1, 2};
-      status = AudioConverterSetProperty(audio_, kAudioConverterDecompressionMagicCookie, sizeof(cookie), cookie);
-      if (status) return CodecResult<void>::Failure(AppleError(status, "AAC magic cookie was rejected"));
+      if (!cookie.empty()) {
+        status = AudioConverterSetProperty(audio_, kAudioConverterDecompressionMagicCookie,
+                                           static_cast<UInt32>(cookie.size()), cookie.data());
+        if (status) return CodecResult<void>::Failure(AppleError(status, "Audio decoder cookie was rejected"));
+      }
+      if (audio->codec == CodecId::Opus) {
+        // OpusHead trim belongs to the container timeline. Decode the complete packet here.
+        const AudioConverterPrimeInfo prime{};
+        status = AudioConverterSetProperty(audio_, kAudioConverterPrimeInfo, sizeof(prime), &prime);
+        if (status) return CodecResult<void>::Failure(AppleError(status, "Cannot disable Opus decoder trim"));
+      }
       return CodecResult<void>::Success();
     }
     const auto& video = std::get<VideoDecoderConfig>(config_);
-    auto avc = ParseAvc(video.initialization_data).Value();
+    OSStatus status;
+    NSDictionary* specification = nil;
     std::vector<const std::uint8_t*> parameters;
     std::vector<std::size_t> sizes;
-    for (const auto& p : avc.parameters) { parameters.push_back(reinterpret_cast<const std::uint8_t*>(p.data())); sizes.push_back(p.size()); }
-    auto status = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, parameters.size(), parameters.data(),
-        sizes.data(), avc.length_size, &description_);
-    if (status) return CodecResult<void>::Failure(AppleError(status, "AVC parameter sets were rejected"));
+    const auto add_parameters = [&](const auto& entries) {
+      for (const auto& entry : entries) {
+        parameters.push_back(reinterpret_cast<const std::uint8_t*>(entry.data()));
+        sizes.push_back(entry.size());
+      }
+    };
+    if (video.codec == CodecId::Vp9) {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260200
+      if (@available(iOS 26.2, *)) VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
+#endif
+      if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9))
+        return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "VP9 hardware decoding is unavailable"));
+      // VideoToolbox needs a vpcC record for VP9 profile 0 packets from Matroska and WebM.
+      constexpr std::uint8_t vpcc[]{1, 0, 0, 0, 0, 0, 0x82, 2, 2, 2, 0, 0};
+      NSDictionary* extensions = @{(__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms:
+          @{@"vpcC": [NSData dataWithBytes:vpcc length:sizeof(vpcc)]}};
+      status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_VP9, video.width, video.height,
+          (__bridge CFDictionaryRef)extensions, &description_);
+      if (@available(iOS 17.0, *))
+        specification = @{(__bridge NSString*)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES};
+    } else if (video.codec == CodecId::Av1) {
+      if (@available(iOS 17.0, *)) {
+        if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1))
+          return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AV1 hardware decoding is unavailable"));
+        const auto& config = video.initialization_data;
+        NSDictionary* extensions = @{(__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms:
+            @{@"av1C": [NSData dataWithBytes:config.data() length:config.size()]}};
+        status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_AV1, video.width, video.height,
+            (__bridge CFDictionaryRef)extensions, &description_);
+        specification = @{(__bridge NSString*)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES};
+      } else {
+        return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AV1 decoding requires iOS 17 or later"));
+      }
+    } else if (video.codec == CodecId::ProRes) {
+      status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, ProResCodecType(video.prores_sample_entry),
+          video.width, video.height, nullptr, &description_);
+    } else if (video.codec == CodecId::Hevc) {
+      const auto hevc = ParseHevcConfiguration(video.initialization_data, true, true);
+      add_parameters(hevc.parameters);
+      status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, parameters.size(),
+          parameters.data(), sizes.data(), hevc.length, nullptr, &description_);
+    } else {
+      const auto avc = ParseAvc(video.initialization_data).Value();
+      add_parameters(avc.parameters);
+      status = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, parameters.size(),
+          parameters.data(), sizes.data(), avc.length_size, &description_);
+    }
+    if (status) return CodecResult<void>::Failure(AppleError(status, "Video format description was rejected"));
     const auto dimensions = CMVideoFormatDescriptionGetDimensions(description_);
     if (dimensions.width <= 0 || dimensions.height <= 0 || dimensions.width > video.width || dimensions.height > video.height)
-      return CodecResult<void>::Failure(Error(CodecErrorCode::InvalidArgument, "AVC dimensions exceed configured bounds"));
-    NSDictionary* attributes = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)};
+      return CodecResult<void>::Failure(Error(CodecErrorCode::InvalidArgument, "Video dimensions exceed configured bounds"));
+    const auto pixel_type = video.output == VideoPixelFormat::P010
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    NSDictionary* attributes = video.output_storage == VideoStorage::Platform ? @{
+      (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(pixel_type),
+      (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
+      (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    } : @{(id)kCVPixelBufferPixelFormatTypeKey: @(pixel_type)};
     VTDecompressionOutputCallbackRecord callback{Output, this};
-    status = VTDecompressionSessionCreate(kCFAllocatorDefault, description_, nullptr, (__bridge CFDictionaryRef)attributes, &callback, &video_);
+    status = VTDecompressionSessionCreate(kCFAllocatorDefault, description_, (__bridge CFDictionaryRef)specification,
+        (__bridge CFDictionaryRef)attributes, &callback, &video_);
+    if (video.codec == CodecId::ProRes && (status == kVTCouldNotFindVideoDecoderErr ||
+        status == kVTVideoDecoderUnsupportedDataFormatErr))
+      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported,
+          "VideoToolbox cannot decode this ProRes 422 configuration", std::to_string(status)));
     if (status) return CodecResult<void>::Failure(AppleError(status, "VTDecompressionSessionCreate failed"));
     return CodecResult<void>::Success();
   }
   CodecResult<SubmitStatus> Submit(const EncodedPacket& packet) override {
     if (audio_) {
       if (!audio_packets_.empty()) return CodecResult<SubmitStatus>::Success(SubmitStatus::WouldBlock);
-      audio_packets_.push_back(packet);
-      audio_times_.push_back(packet.pts);
+      const auto samples = AudioPacketSamples(std::get<AudioDecoderConfig>(config_), packet.data.AsBytes());
+      if (!samples.Succeeded()) return CodecResult<SubmitStatus>::Failure(samples.Error());
+      audio_packets_.push_back({packet, samples.Value()});
+      if (mp3_) mp3_->Expect(packet.pts);
+      else audio_times_.emplace_back(packet.pts, samples.Value());
       return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
     }
     CMBlockBufferRef block = nullptr;
     auto bytes = packet.data.AsBytes();
     auto status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, bytes.size(), kCFAllocatorDefault,
         nullptr, 0, bytes.size(), 0, &block);
-    if (status) return CodecResult<SubmitStatus>::Failure(AppleError(status, "Cannot allocate AVC input"));
+    if (status) return CodecResult<SubmitStatus>::Failure(AppleError(status, "Cannot allocate compressed video input"));
     status = CMBlockBufferReplaceDataBytes(bytes.data(), block, 0, bytes.size());
     CMSampleBufferRef sample = nullptr;
     if (!status) {
@@ -102,12 +220,16 @@ public:
       status = CMSampleBufferCreateReady(kCFAllocatorDefault, block, description_, 1, 1, &time, 1, &size, &sample);
     }
     CFRelease(block);
-    if (status) return CodecResult<SubmitStatus>::Failure(AppleError(status, "Cannot create AVC sample"));
+    if (status) return CodecResult<SubmitStatus>::Failure(AppleError(status, "Cannot create compressed video sample"));
     VTDecodeInfoFlags flags = 0;
-    status = VTDecompressionSessionDecodeFrame(video_, sample, 0, nullptr, &flags);
+    const auto& video = std::get<VideoDecoderConfig>(config_);
+    const bool hidden = (video.codec == CodecId::Vp9 && !Vp9PacketDisplays(bytes).Value()) ||
+        (video.codec == CodecId::Av1 && !InspectAv1Packet(bytes).pictures);
+    status = VTDecompressionSessionDecodeFrame(video_, sample, hidden ? kVTDecodeFrame_DoNotOutputFrame : 0,
+        hidden ? this : nullptr, &flags);
     CFRelease(sample);
-    if (status) return CodecResult<SubmitStatus>::Failure(AppleError(status, "AVC decoding failed"));
-    if (flags & kVTDecodeInfo_FrameDropped)
+    if (status) return CodecResult<SubmitStatus>::Failure(AppleError(status, "VideoToolbox decoding failed"));
+    if (!hidden && (flags & kVTDecodeInfo_FrameDropped))
       return CodecResult<SubmitStatus>::Failure(Error(CodecErrorCode::InvalidData, "VideoToolbox dropped a frame"));
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
@@ -133,7 +255,7 @@ public:
     if (video_) {
       auto status = VTDecompressionSessionFinishDelayedFrames(video_);
       if (!status) status = VTDecompressionSessionWaitForAsynchronousFrames(video_);
-      if (status) return CodecResult<SubmitStatus>::Failure(AppleError(status, "AVC drain failed"));
+      if (status) return CodecResult<SubmitStatus>::Failure(AppleError(status, "VideoToolbox drain failed"));
     }
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
@@ -169,64 +291,92 @@ private:
     }
     self.active_packet_ = std::move(self.audio_packets_.front());
     self.audio_packets_.pop_front();
-    const auto bytes = self.active_packet_->data.AsBytes();
+    const auto bytes = self.active_packet_->packet.data.AsBytes();
     *count = 1;
     data->mNumberBuffers = 1;
     data->mBuffers[0] = {std::get<AudioDecoderConfig>(self.config_).output.ChannelCount(),
         static_cast<UInt32>(bytes.size()), const_cast<std::byte*>(bytes.data())};
-    self.packet_description_ = {0, 1024, static_cast<UInt32>(bytes.size())};
+    self.packet_description_ = {0, self.active_packet_->samples, static_cast<UInt32>(bytes.size())};
     if (descriptions) *descriptions = &self.packet_description_;
     return noErr;
   }
   CodecResult<std::optional<BackendOutput>> ReadAudio() {
     using R = CodecResult<std::optional<BackendOutput>>;
     if (eos_) return R::Success(std::nullopt);
-    const auto format = std::get<AudioDecoderConfig>(config_).output;
+    const auto& config = std::get<AudioDecoderConfig>(config_);
+    const auto format = config.output;
     const auto count = format.packing == AudioPacking::Planar ? format.ChannelCount() : 1;
     const auto stride = format.BytesPerSample() * format.ChannelCount() / count;
     struct Buffers { UInt32 count; AudioBuffer planes[2]; } buffers{};
     buffers.count = count;
-    std::vector<Bytes> storage(count, Bytes(1024 * stride));
+    const auto expected = audio_times_.empty() ? audio_sample_limit_ : audio_times_.front().second;
+    UInt32 samples = expected;
+    std::vector<Bytes> storage(count, Bytes(samples * stride));
     for (unsigned i = 0; i < count; ++i) buffers.planes[i] = {format.ChannelCount() / count,
         static_cast<UInt32>(storage[i].size()), storage[i].data()};
-    UInt32 samples = 1024;
     const auto status = AudioConverterFillComplexBuffer(audio_, Input, this, &samples,
         reinterpret_cast<AudioBufferList*>(&buffers), nullptr);
-    if (status && status != NeedInput) return R::Failure(AppleError(status, "AAC conversion failed"));
+    if (status && status != NeedInput) return R::Failure(AppleError(status, "AudioConverter decoding failed"));
+    if ((config.codec == CodecId::Alac || config.codec == CodecId::Opus) && !audio_times_.empty() && samples != expected)
+      return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter changed the decoded packet sample count"));
     if (samples) {
-      if (audio_times_.empty()) return R::Failure(Error(CodecErrorCode::InvalidData, "AAC output has no input timing"));
-      AudioFrame frame{format, audio_times_.front(), samples, {}};
-      audio_times_.pop_front();
+      if (!mp3_ && audio_times_.empty())
+        return R::Failure(Error(CodecErrorCode::InvalidData, "PCM output has no input timing"));
+      AudioFrame frame{format, mp3_ ? MediaTimestamp{0, format.sample_rate} : audio_times_.front().first, samples, {}};
       for (auto& bytes : storage) { bytes.resize(samples * stride); frame.planes.push_back(Own(std::move(bytes))); }
+      if (mp3_) {
+        const auto buffered = mp3_->Append(frame);
+        if (!buffered.Succeeded()) return R::Failure(buffered.Error());
+        if (auto packet = mp3_->Read()) return R::Success(BackendOutput{DecodedFrame{std::move(*packet)}});
+        return R::Success(std::nullopt);
+      }
+      if (audio_gain_ != 1.0f) {
+        auto adjusted = CopyAudio(frame, format, audio_gain_);
+        if (!adjusted.Succeeded()) return R::Failure(adjusted.Error());
+        frame = std::move(adjusted).Value();
+      }
+      audio_times_.pop_front();
       return R::Success(BackendOutput{DecodedFrame{std::move(frame)}});
     }
-    if (finished_ && status == noErr) { eos_ = true; return R::Success(BackendOutput{EndOfStream{}}); }
+    if (finished_ && status == noErr) {
+      if (mp3_ && !mp3_->Drained())
+        return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter MP3 drain has missing PCM samples"));
+      eos_ = true;
+      return R::Success(BackendOutput{EndOfStream{}});
+    }
     return R::Success(std::nullopt);
   }
-  static void Output(void* context, void*, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image,
+  static void Output(void* context, void* hidden, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image,
       CMTime pts, CMTime duration) {
     auto& self = *static_cast<IOSDecoder*>(context);
     std::lock_guard lock(self.output_mutex_);
     if (self.failure_) return;
+    if (hidden && !status) return;
     if (status || !image || (flags & kVTDecodeInfo_FrameDropped)) {
       self.failure_ = AppleError(status, "VideoToolbox returned a failed/dropped frame"); return;
     }
     try {
       const auto& config = std::get<VideoDecoderConfig>(self.config_);
       const auto type = CVPixelBufferGetPixelFormatType(image);
-      if (type != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && type != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-        self.failure_ = Error(CodecErrorCode::Unsupported, "VideoToolbox did not return 8-bit NV12"); return;
+      const bool ten_bit = type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                           type == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+      const bool eight_bit = type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                             type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+      if ((!ten_bit && !eight_bit) || ten_bit != (config.output == VideoPixelFormat::P010)) {
+        self.failure_ = Error(CodecErrorCode::Unsupported, "VideoToolbox returned an unexpected CPU pixel format"); return;
       }
       VideoFormat format;
+      format.pixel_format = ten_bit ? VideoPixelFormat::P010 : VideoPixelFormat::NV12;
       format.width = static_cast<std::uint32_t>(CVPixelBufferGetWidth(image));
       format.height = static_cast<std::uint32_t>(CVPixelBufferGetHeight(image));
       if (format.width > config.width || format.height > config.height) {
-        self.failure_ = Error(CodecErrorCode::InvalidData, "AVC output exceeds configured dimensions"); return;
+        self.failure_ = Error(CodecErrorCode::InvalidData, "Video output exceeds configured dimensions"); return;
       }
       const auto rect = CVImageBufferGetCleanRect(image);
       format.visible = {static_cast<std::uint32_t>(rect.origin.x), static_cast<std::uint32_t>(rect.origin.y),
           static_cast<std::uint32_t>(rect.size.width), static_cast<std::uint32_t>(rect.size.height)};
-      format.range = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? ColorRange::Full : ColorRange::Limited;
+      format.range = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+          type == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ? ColorRange::Full : ColorRange::Limited;
       if (auto aspect = CVBufferCopyAttachment(image, kCVImageBufferPixelAspectRatioKey, nullptr)) {
         std::int64_t horizontal = 0, vertical = 0;
         bool valid = false;
@@ -253,8 +403,18 @@ private:
       if (attachment(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2)) format.primaries = ColorPrimaries::BT709;
       else if (attachment(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020)) format.primaries = ColorPrimaries::BT2020;
       if (attachment(kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2)) format.transfer = ColorTransfer::BT709;
+      else if (attachment(kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) format.transfer = ColorTransfer::PQ;
+      else if (attachment(kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) format.transfer = ColorTransfer::HLG;
       if (attachment(kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) format.matrix = ColorMatrix::BT709;
       else if (attachment(kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) format.matrix = ColorMatrix::BT601;
+      else if (attachment(kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020)) format.matrix = ColorMatrix::BT2020;
+      const auto duration_on_timeline = CMTIME_IS_NUMERIC(duration) ? std::optional(Timestamp(duration)) : std::nullopt;
+      if (config.output_storage == VideoStorage::Platform) {
+        auto retained = ios::RetainPixelBuffer(image, format, Timestamp(pts), duration_on_timeline);
+        if (!retained.Succeeded()) self.failure_ = retained.Error();
+        else self.output_.push_back(DecodedFrame{std::move(retained).Value()});
+        return;
+      }
       auto owner = std::make_shared<PixelMapping>(image, &self.failure_);
       const auto locked = CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
       if (locked) { self.failure_ = AppleError(locked, "Cannot map decoded pixels"); return; }
@@ -264,10 +424,9 @@ private:
         const auto stride = CVPixelBufferGetBytesPerRowOfPlane(image, i);
         const auto size = stride * CVPixelBufferGetHeightOfPlane(image, i);
         auto* base = static_cast<const std::byte*>(CVPixelBufferGetBaseAddressOfPlane(image, i));
-        planes.push_back({BufferReference({base, size}, owner), stride, i ? 2u : 1u});
+        planes.push_back({BufferReference({base, size}, owner), stride, (i ? 2u : 1u) * (ten_bit ? 2u : 1u)});
       }
-      auto copied = CopyVideo(format, Timestamp(pts), CMTIME_IS_NUMERIC(duration) ? std::optional(Timestamp(duration)) : std::nullopt,
-          std::move(planes), config.output);
+      auto copied = CopyVideo(format, Timestamp(pts), duration_on_timeline, std::move(planes), config.output);
       owner.reset();
       if (!copied.Succeeded()) self.failure_ = copied.Error();
       else if (!self.failure_) self.output_.push_back(DecodedFrame{std::move(copied).Value()});
@@ -277,9 +436,16 @@ private:
   AudioConverterRef audio_ = nullptr;
   VTDecompressionSessionRef video_ = nullptr;
   CMVideoFormatDescriptionRef description_ = nullptr;
-  std::deque<EncodedPacket> audio_packets_;
-  std::optional<EncodedPacket> active_packet_;
-  std::deque<MediaTimestamp> audio_times_;
+  struct AudioInput {
+    EncodedPacket packet;
+    unsigned samples;
+  };
+  std::deque<AudioInput> audio_packets_;
+  std::optional<AudioInput> active_packet_;
+  std::deque<std::pair<MediaTimestamp, unsigned>> audio_times_;
+  unsigned audio_sample_limit_ = 0;
+  std::optional<PcmPackets> mp3_;
+  float audio_gain_ = 1.0f;
   AudioStreamPacketDescription packet_description_{};
   std::mutex output_mutex_;
   std::deque<DecodedFrame> output_;

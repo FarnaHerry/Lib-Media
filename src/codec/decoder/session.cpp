@@ -107,7 +107,7 @@ template<class Output> CodecResult<SubmitStatus> DecoderState<Output>::Submit(co
     auto copy = packet;
     copy.data = BufferReference(owner->bytes, owner);
     ScheduleLocked();
-    input_.push_back(std::move(copy));
+    input_.push_back({std::move(copy), valid.Value()});
     credit->notify = true;
     needs_key_ = false;
     return R::Success(SubmitStatus::Accepted);
@@ -269,13 +269,15 @@ template<class Output> void DecoderState<Output>::Run(bool credit_available) {
   {
     std::lock_guard lock(mutex_);
     terminal = phase_ == Phase::Closed || phase_ == Phase::Failed;
-    if (!terminal && ((!input_.empty() && !waiting_credit_) || !inflight_.empty() || (phase_ == Phase::Draining && input_.empty() && !eos_queued_))) ScheduleLocked(2);
+    if (!terminal && ((!input_.empty() && !waiting_credit_) || !inflight_.empty() ||
+                      (backend_ && backend_->HasPendingInput()) || (phase_ == Phase::Draining && input_.empty() && !eos_queued_)))
+      ScheduleLocked(2);
   }
   if (terminal) Cleanup();
 }
 template<class Output> void DecoderState<Output>::PublishReordered(bool all) {
   constexpr bool video = std::is_same_v<Output, VideoDecodeOutput>;
-  const auto delay = video && !all ? 16u : 0u;
+  const auto delay = video && !all && !backend_->PresentationOrdered() ? 16u : 0u;
   while (reordered_.size() > delay) {
     auto earliest = std::min_element(reordered_.begin(), reordered_.end(), [](const auto& a, const auto& b) {
       const auto at = std::visit([](const auto& f) { return f.pts; }, a);
@@ -319,7 +321,10 @@ template<class Output> void DecoderState<Output>::Publish(DecodedFrame frame, st
     return platform_pts && item.packet.pts.Rescale(timescale) == platform_pts;
   });
   if (position == inflight_.end()) {
-    failure_ = Error(CodecErrorCode::InvalidData, "Platform output timing does not match an accepted access unit");
+    const auto media = std::holds_alternative<AudioFrame>(frame) ? "audio" : "video";
+    const auto time = platform_pts ? std::to_string(platform_pts->ticks) + "/" + std::to_string(timescale) : "unknown";
+    failure_ = Error(CodecErrorCode::InvalidData, std::string("Platform ") + media + " output timestamp " + time +
+        " does not match an accepted access unit");
     phase_ = Phase::Failed;
     wake_pending_ = true;
     return;
@@ -375,9 +380,10 @@ template<class Output> void DecoderState<Output>::Process(std::uint64_t generati
       std::lock_guard lock(mutex_);
       if (generation != generation_ || (phase_ != Phase::Running && phase_ != Phase::Draining)) return;
       if (!input_.empty()) {
-        credit = Reserve();
-        waiting_credit_ = !credit;
-        if (credit) packet = input_.front();
+        const auto& next = input_.front();
+        if (next.displays) credit = Reserve();
+        waiting_credit_ = next.displays && !credit;
+        if (!waiting_credit_) packet = next.packet;
       } else finish = phase_ == Phase::Draining && !finish_sent_ && !eos_queued_;
     }
     if (packet) {
@@ -386,9 +392,11 @@ template<class Output> void DecoderState<Output>::Process(std::uint64_t generati
       if (result.Value() == SubmitStatus::WouldBlock) return;
       std::lock_guard lock(mutex_);
       if (generation != generation_) return;
-      auto timing = std::move(input_.front());
-      timing.data = {};
-      inflight_.push_back({std::move(timing), std::move(credit)});
+      if (credit) {
+        auto timing = std::move(input_.front().packet);
+        timing.data = {};
+        inflight_.push_back({std::move(timing), std::move(credit)});
+      }
       input_.pop_front();
     } else if (finish) {
       auto result = backend_->Finish();

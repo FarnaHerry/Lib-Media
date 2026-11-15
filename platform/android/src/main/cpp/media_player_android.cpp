@@ -1,11 +1,13 @@
 #include <huxerui/android/platform_registry.h>
 
+#include "media_video_android.h"
 #include "player/channel_player.h"
 #include "player/state.h"
 
 namespace huxerui::media::detail {
 
 void InstallPlatform(ApplicationContext& context) {
+  InstallSurfacePreview(context);
   android::JavaPlatformModuleFactory<std::shared_ptr<PlatformChannel>> cache;
   cache.class_name = "org.huxerui.lib.media.HttpCacheModule$Factory";
   cache.create = [](PlatformChannel channel) { return std::make_shared<PlatformChannel>(std::move(channel)); };
