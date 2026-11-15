@@ -1,13 +1,22 @@
+# Build trees generated in this checkout
 /.huxerui/
 /dist/
 /build/
+/build-*/
 /cmake-build-*/
-/.cache/
 
+# Local caches and tooling state
+/.cache/
+/traces/
+
+# Editors and IDEs
 /.idea/
 /.vscode/
-/.agents/
 /.vs/
+/.agents/
 
+# OS and editor scratch files
 .DS_Store
 Thumbs.db
+*.user
+*.swp
