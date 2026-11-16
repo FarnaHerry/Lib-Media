@@ -11,8 +11,9 @@ import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
-import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -31,20 +32,10 @@ import java.util.Map;
 
 public final class MediaPlayerModule implements HuxerUIPlatformModule {
     private static final Map<Long, WeakReference<MediaPlayerModule>> sessions = new HashMap<>();
-
-    /**
-     * 网络媒体的 HTTP 参数。
-     *
-     * 默认的 `ExoPlayer.Builder(context)` 用的是一把「裸」的 DefaultHttpDataSource：
-     *   * User-Agent 是 ExoPlayer 自己的默认串（有的 CDN 会按 UA 拦）；
-     *   * **跨协议重定向是关的**（`allowCrossProtocolRedirects=false`）—— CDN 把 https 302 到
-     *     另一个主机/协议时就整条放不出来，报的正是「could not play the source」；
-     *   * 连接/读取超时都是 8 秒，弱网下很容易被判失败。
-     * 这里把三条都配好（超时放宽到 15s/20s），直连才真的可用。
-     */
+    /** Application HTTP identity and timeout overrides for network media. */
     private static final String USER_AGENT = "acgu-media/1.0 (Android)";
-    private static final int CONNECT_TIMEOUT_MS = 15_000;
-    private static final int READ_TIMEOUT_MS = 20_000;
+    private static final int HTTP_CONNECT_TIMEOUT_MS = 15_000;
+    private static final int HTTP_READ_TIMEOUT_MS = 20_000;
     private static final AudioAttributes AUDIO_ATTRIBUTES =
             new AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -203,9 +194,9 @@ public final class MediaPlayerModule implements HuxerUIPlatformModule {
         }
         final DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
                 .setUserAgent(USER_AGENT)
-                .setConnectTimeoutMs(CONNECT_TIMEOUT_MS)
-                .setReadTimeoutMs(READ_TIMEOUT_MS)
-                .setAllowCrossProtocolRedirects(true);
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(HTTP_CONNECT_TIMEOUT_MS)
+                .setReadTimeoutMs(HTTP_READ_TIMEOUT_MS);
         DataSource.Factory sourceFactory = http;
         if (args.requireField("kind").requireString().equals("http")) {
             final String directory = args.requireField("cacheDirectory").requireString();
@@ -221,10 +212,12 @@ public final class MediaPlayerModule implements HuxerUIPlatformModule {
         // 每次 load 都会新建一个 ExoPlayer，所以 LoadControl 也每次新建 —— 预算作为会话级偏好留在
         // 本对象上（见 bufferBudgetSeconds 与 "bufferBudget" 命令），新 player 直接继承它。
         final BudgetLoadControl control = new BudgetLoadControl(secondsToMicros(bufferBudgetSeconds));
-        final ExoPlayer current =
-                new ExoPlayer.Builder(context, new DefaultMediaSourceFactory(sourceFactory))
-                        .setLoadControl(control)
-                        .build();
+        // DefaultDataSource keeps file, content, and asset playback working while delegating
+        // network URIs to the (optionally cached) HTTP source.
+        final ExoPlayer current = new ExoPlayer.Builder(context,
+                new DefaultMediaSourceFactory(new DefaultDataSource.Factory(context, sourceFactory)))
+                .setLoadControl(control)
+                .build();
         player = current;
         loadControl = control;
         // 息屏/后台继续放：ExoPlayer 会自己申请唤醒锁（应用侧已声明 WAKE_LOCK 权限）。
@@ -276,7 +269,8 @@ public final class MediaPlayerModule implements HuxerUIPlatformModule {
             }
             @Override
             public void onRenderedFirstFrame() {
-                if (valid() && surface != null) surface.firstFrameRendered(current);
+                if (valid() && surface != null)
+                    surface.firstFrameRendered(current);
             }
             @Override
             public void onVideoSizeChanged(VideoSize size) {

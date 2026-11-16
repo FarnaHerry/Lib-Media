@@ -19,7 +19,7 @@ public final class VideoSurfaceView implements HuxerUIPlatformView {
     private final View shutter;
     private final FrameLayout host;
     private ExoPlayer attached;
-    private boolean firstFrameRendered;
+    private boolean hasFirstFrame;
     private String fit = "contain", horizontal = "center", vertical = "center";
 
     public static final class Factory implements HuxerUIPlatformView.Factory {
@@ -46,7 +46,8 @@ public final class VideoSurfaceView implements HuxerUIPlatformView {
         host.setClipChildren(true);
         host.addView(texture, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        // 纹理必须能创建 SurfaceTexture 才能解码；用遮挡层等首帧，不能靠隐藏纹理等尺寸。
+        // The texture must stay attached to create a SurfaceTexture. Hide it with a shutter
+        // instead of making it invisible while waiting for the first frame and video size.
         host.addView(shutter, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         texture.setVisibility(View.INVISIBLE);
@@ -69,7 +70,7 @@ public final class VideoSurfaceView implements HuxerUIPlatformView {
             refresh();
             return;
         }
-        firstFrameRendered = false;
+        hasFirstFrame = false;
         shutter.setVisibility(View.VISIBLE);
         if (attached != null)
             attached.clearVideoTextureView(texture);
@@ -79,19 +80,22 @@ public final class VideoSurfaceView implements HuxerUIPlatformView {
         refresh();
     }
     void refresh() {
-        // 缓存首帧可能早于下一次布局；先同步更新比例，不能 requestLayout 后就显示整屏纹理。
+        // Apply the current video size synchronously before the next layout pass; otherwise a
+        // cached first frame can be shown at the full host size for one frame.
         texture.setVisibility(attached != null ? View.VISIBLE : View.INVISIBLE);
         layoutVideo();
         host.requestLayout();
     }
     void firstFrameRendered(ExoPlayer player) {
-        if (attached != player) return;
-        firstFrameRendered = true;
+        if (attached != player)
+            return;
+        hasFirstFrame = true;
         refresh();
     }
     private void layoutVideo() {
         VideoSize size = attached == null ? VideoSize.UNKNOWN : attached.getVideoSize();
-        if (size.width <= 0 || size.height <= 0 || host.getWidth() <= 0 || host.getHeight() <= 0) {
+        if (size.width <= 0 || size.height <= 0
+                || host.getWidth() <= 0 || host.getHeight() <= 0) {
             shutter.setVisibility(View.VISIBLE);
             texture.layout(0, 0, host.getWidth(), host.getHeight());
             return;
@@ -117,16 +121,17 @@ public final class VideoSurfaceView implements HuxerUIPlatformView {
                                 : vertical.equals("end") ? 1
                                                          : 0.5f));
         texture.layout(x, y, x + Math.round(width), y + Math.round(height));
-        // 首帧、真实画幅与宿主尺寸都就绪，而且 TextureView 已是最终比例，才撤遮挡。
-        // 暂停/SeekTo(0)/同会话晋升不重置首帧标记，保留邻居已经画出的那一帧。
-        shutter.setVisibility(firstFrameRendered ? View.INVISIBLE : View.VISIBLE);
+        // Reveal the picture only after the first frame, the real video size, and the host
+        // dimensions are known, so no black, stale, or unscaled frame is shown.
+        shutter.setVisibility(hasFirstFrame ? View.INVISIBLE : View.VISIBLE);
     }
     @Override
     public HuxerUIPlatformChannel.Cancellation invoke(
             String method, PlatformPayload args, HuxerUIPlatformChannel.Result result) {
         if (method.equals("bind")) {
             final MediaPlayerModule wanted = MediaPlayerModule.find(args.requireInt64());
-            // 同会话重复绑定不拆纹理、不清首帧标记；角色晋升不能重新盖住已预热的画面。
+            // Re-binding the session that already owns this surface must not detach the texture
+            // or reset the presented frame.
             if (session != wanted || session == null || session.surface != this) {
                 unbind();
                 session = wanted;
