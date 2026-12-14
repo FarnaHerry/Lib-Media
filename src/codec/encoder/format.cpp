@@ -78,8 +78,8 @@ CodecResult<void> ValidateAudioEncodeFormat(const AudioEncodeFormat& format, con
     }
     if (config.codec == CodecId::Aac) {
       auto parsed = ParseAac(format.initialization_data);
-      if (parsed.Succeeded() && parsed.Value().sample_rate == format.sample_rate &&
-          parsed.Value().channels == config.input.ChannelCount()) return R::Success();
+      if (parsed.Succeeded() && parsed->sample_rate == format.sample_rate &&
+          parsed->channels == config.input.ChannelCount()) return R::Success();
     }
   }
   return R::Failure(Error(CodecErrorCode::Unsupported, "Encoder returned an unexpected audio stream format"));
@@ -636,7 +636,7 @@ CodecResult<VideoEncoderPicture> InspectVideoEncoderPacket(const EncodedPacket& 
       picture.headers |= type == 7 || type == 8 || type == 9 || type == 14;
       if (type == 7 || type == 8) {
         bool found = false;
-        for (const auto& parameter : config.Value().parameters)
+        for (const auto& parameter : config->parameters)
           if (std::ranges::equal(parameter, nal)) found = true;
         if (!found) VideoUnsupported("H.264 parameter sets changed inside the stream");
       }

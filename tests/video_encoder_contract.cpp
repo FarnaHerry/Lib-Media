@@ -275,7 +275,7 @@ void Validation() {
       std::byte{0xc0}, std::byte{0x80}, std::byte{0x0f}, std::byte{0x20},
       std::byte{0}, std::byte{0}, std::byte{0}, std::byte{2}, std::byte{0x65}, std::byte{0xb8}};
   auto normalized = NormalizeVideoEncoderPacket(prefixed, 4, 1024);
-  Check(normalized.Succeeded() && normalized.Value().size() == 6 && normalized.Value()[4] == std::byte{0x65},
+  Check(normalized.Succeeded() && normalized->size() == 6 && normalized.Value()[4] == std::byte{0x65},
       "Optional base-layer prefix changed the AVC picture");
   prefixed[6] = std::byte{0x90};
   Check(!NormalizeVideoEncoderPacket(prefixed, 4, 1024).Succeeded(), "An extension-layer prefix was silently stripped");

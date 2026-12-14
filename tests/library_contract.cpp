@@ -30,7 +30,7 @@ int main() {
     Invalid([] { ValidatePickerOptions(static_cast<MediaFilter>(99), 1); });
     const auto selection = [](const PlatformPayload& payload) { return DecodeSelection(payload, 1); };
     auto dismissal = DecodeLibraryReply<std::vector<FileReference>>(PlatformPayload{}, selection);
-    Check(dismissal.Succeeded() && dismissal.Value().empty(), "Platform dismissal must be a successful empty selection");
+    Check(dismissal.Succeeded() && dismissal->empty(), "Platform dismissal must be a successful empty selection");
     auto denied = DecodeLibraryReply<std::vector<FileReference>>(
         PlatformError{"media/permission", "denied", {}}, selection);
     Check(!denied.Succeeded() && denied.Error().code == MediaLibraryErrorCode::PermissionDenied,
@@ -43,7 +43,7 @@ int main() {
     Invalid([] { DecodeSelection(PlatformPayload::List{1}, 1); });
     auto unsupported = DecodeLibraryReply<MediaLibraryCapabilities>(PlatformPayload::Object{
         {"maxSelectionCount", 0}, {"canSave", true}}, DecodeCapabilities);
-    Check(unsupported.Succeeded() && !unsupported.Value().CanPick() && unsupported.Value().can_save,
+    Check(unsupported.Succeeded() && !unsupported->CanPick() && unsupported->can_save,
           "Selection and saving availability must remain independent");
     auto supported = DecodeCapabilities(PlatformPayload::Object{{"maxSelectionCount", 3}, {"canSave", false}});
     Check(supported.CanPick() && supported.max_selection_count == 3 && !supported.can_save,

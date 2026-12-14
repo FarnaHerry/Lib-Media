@@ -156,7 +156,7 @@ bool AnnexBTrack::IsReordered(const ContainerPacket& packet) const {
   const auto info = InspectVideoEncoderPacket({packet.data, packet.pts.value_or(MediaTimestamp{}), packet.dts, packet.duration,
       packet.sync_sample.value_or(false)}, format);
   if (!info.Succeeded()) Fail(Invalid, info.Error().message);
-  return info.Value().b_frame;
+  return info->b_frame;
 }
 
 std::unique_ptr<ContainerReader> OpenAnnexBReader(ContainerInput input, CodecId codec) {

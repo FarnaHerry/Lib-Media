@@ -586,7 +586,7 @@ struct PickerActions {
       auto& state = *actions.session;
       if (check_capability) {
         auto capabilities = co_await state.library.CapabilitiesAsync();
-        state.supported = capabilities.Succeeded() && capabilities.Value().can_browse;
+        state.supported = capabilities.Succeeded() && capabilities->can_browse;
         if (!capabilities.Succeeded()) state.page_failed = true;
       }
       if (state.supported) state.access = co_await CheckAccess(actions.application, actions.filter);
@@ -801,7 +801,7 @@ struct PickerActions {
         auto visible = co_await state.library.FindAssetsAsync(ids);
         if (!visible.Succeeded()) {
           state.message = labels::picker_confirm_error;
-        } else if (visible.Value().size() != ids.size()) {
+        } else if (visible->size() != ids.size()) {
           std::unordered_set<std::string> remaining;
           for (const auto& item : visible.Value()) remaining.insert(item.id.value);
           std::erase_if(state.selected, [&](const MediaAsset& item) { return !remaining.contains(item.id.value); });

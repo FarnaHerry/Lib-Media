@@ -132,7 +132,7 @@ public:
       if (description.codec == CodecId::Hevc)
         states_[i].nal_length = HevcNalLength(description.initialization_data, false, BadArgument);
       if (description.codec == CodecId::H264)
-        states_[i].nal_length = ParseAvc(description.initialization_data).Value().length_size;
+        states_[i].nal_length = ParseAvc(description.initialization_data)->length_size;
       if (description.codec == CodecId::Vorbis)
         states_[i].vorbis = std::make_unique<VorbisHeaders>(description.initialization_data, BadArgument);
       has_video_ |= tracks[i].kind == TrackKind::Video;
@@ -506,7 +506,7 @@ void ValidateMatroska(ContainerFormat format, std::span<const MediaTrack> tracks
       } else {
         const auto aac = ParseAac(AacLcInitialization(description.initialization_data));
         if (!aac.Succeeded()) Fail(Unsupported, aac.Error().message);
-        if (description.sample_rate != aac.Value().sample_rate || description.channel_count != aac.Value().channels)
+        if (description.sample_rate != aac->sample_rate || description.channel_count != aac->channels)
           Fail(BadArgument, "Matroska AAC track does not match AudioSpecificConfig");
       }
       Delay(track);

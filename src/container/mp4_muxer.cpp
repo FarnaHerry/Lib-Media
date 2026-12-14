@@ -804,7 +804,7 @@ void ValidateMp4(ContainerFormat format, std::span<const MediaTrack> tracks, con
       if (track.kind == TrackKind::Audio && description.codec == CodecId::Aac && description.framing == PacketFraming::CodecPacket) {
         const auto config = ParseAac(AacLcInitialization(description.initialization_data));
         if (!config.Succeeded()) Fail(ContainerErrorCode::Unsupported, config.Error().message);
-        if (description.sample_rate != config.Value().sample_rate || description.channel_count != config.Value().channels ||
+        if (description.sample_rate != config->sample_rate || description.channel_count != config->channels ||
             *description.sample_rate > 65535 || (!description.sample_entry.empty() && description.sample_entry != "mp4a"))
           Fail(WriteError, "MP4 AAC track metadata does not match AudioSpecificConfig");
         if (options.layout == ContainerLayout::Fragmented) {

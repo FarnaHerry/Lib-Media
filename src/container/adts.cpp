@@ -138,7 +138,7 @@ void ValidateAdts(std::span<const MediaTrack> tracks) {
   const auto& description = track.descriptions.front();
   const auto config = ParseAac(AacLcInitialization(description.initialization_data));
   if (!config.Succeeded()) Fail(ContainerErrorCode::Unsupported, config.Error().message);
-  if (description.sample_rate != config.Value().sample_rate || description.channel_count != config.Value().channels ||
+  if (description.sample_rate != config->sample_rate || description.channel_count != config->channels ||
       (track.timescale && track.timescale != description.sample_rate))
     Fail(ContainerErrorCode::InvalidArgument, "ADTS track metadata does not match AudioSpecificConfig");
   if (track.priming_samples.value_or(0) || track.padding_samples.value_or(0))

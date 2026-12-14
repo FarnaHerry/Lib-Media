@@ -112,7 +112,7 @@ CodecResult<unsigned> AudioSampleLimit(const AudioDecoderConfig& config) {
       case CodecId::Aac: {
         const auto info = ParseAac(config.initialization_data);
         if (!info.Succeeded()) return R::Failure(info.Error());
-        return matches(info.Value().sample_rate, info.Value().channels, 1024);
+        return matches(info->sample_rate, info->channels, 1024);
       }
       case CodecId::Ac3: case CodecId::Eac3: case CodecId::Dts:
         return R::Failure(Error(CodecErrorCode::Unsupported, "This imported audio codec has no Lib-Media decoder"));
@@ -342,7 +342,7 @@ CodecResult<bool> ValidatePacket(const EncodedPacket& packet, const DecoderConfi
       return R::Success(true);
     }
     const auto parsed = ParseAvc(video->initialization_data);
-    const auto length = parsed.Value().length_size;
+    const auto length = parsed->length_size;
     auto bytes = packet.data.AsBytes();
     bool idr = false, picture = false;
     for (std::size_t i = 0; i < bytes.size();) {

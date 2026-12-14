@@ -114,15 +114,15 @@ void AudioReferenceEvidence() {
   snapshot.sample_rates = {{48000}, {44100}};
   const auto rejected = ApplyAudioDecoderProbe(snapshot, 48000,
       CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Rejected stereo reference")));
-  Check(rejected.Succeeded() && rejected.Value().availability == CodecSupport::Unknown &&
-        rejected.Value().sample_rates.front().support == CodecSupport::Unknown &&
-        rejected.Value().sample_rates.back().support == CodecSupport::Unknown &&
-        rejected.Value().channel_layouts.front().support == CodecSupport::Unknown &&
-        !rejected.Value().diagnostic.empty(), "One rejected configuration marked the codec unavailable");
+  Check(rejected.Succeeded() && rejected->availability == CodecSupport::Unknown &&
+        rejected->sample_rates.front().support == CodecSupport::Unknown &&
+        rejected->sample_rates.back().support == CodecSupport::Unknown &&
+        rejected->channel_layouts.front().support == CodecSupport::Unknown &&
+        !rejected->diagnostic.empty(), "One rejected configuration marked the codec unavailable");
   const auto accepted = ApplyAudioDecoderProbe(std::move(snapshot), 44100, CodecResult<void>::Success());
-  Check(accepted.Succeeded() && accepted.Value().availability == CodecSupport::Supported &&
-        accepted.Value().sample_rates.front().support == CodecSupport::Unknown &&
-        accepted.Value().sample_rates.back().support == CodecSupport::Supported,
+  Check(accepted.Succeeded() && accepted->availability == CodecSupport::Supported &&
+        accepted->sample_rates.front().support == CodecSupport::Unknown &&
+        accepted->sample_rates.back().support == CodecSupport::Supported,
         "A successful probe widened evidence to an untested rate");
 }
 }

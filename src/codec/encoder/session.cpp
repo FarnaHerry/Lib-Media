@@ -697,14 +697,14 @@ void VideoEncoderState::Publish(VideoEncoderBackendOutput value, std::uint64_t g
     }
     auto picture = InspectVideoEncoderPacket(*packet, *format_);
     if (!picture.Succeeded()) throw SessionFailure{picture.Error()};
-    if (picture.Value().headers) {
+    if (picture->headers) {
       auto normalized = NormalizeVideoEncoderPacket(packet->data.AsBytes(), 4, config_.max_packet_bytes, config_.codec, true);
       if (!normalized.Succeeded()) throw SessionFailure{normalized.Error()};
       packet->data = Own(std::move(normalized).Value()); size = packet->data.AsBytes().size();
     }
-    if (needs_key_frame_ && !picture.Value().key_frame) Reject("Video stream must start with a random-access picture");
+    if (needs_key_frame_ && !picture->key_frame) Reject("Video stream must start with a random-access picture");
     needs_key_frame_ = false;
-    b_run_ = picture.Value().b_frame ? b_run_ + 1 : 0;
+    b_run_ = picture->b_frame ? b_run_ + 1 : 0;
     if (config_.max_b_frames && b_run_ > *config_.max_b_frames)
       throw SessionFailure{Error(CodecErrorCode::Unsupported, "Video encoder exceeded the requested B-picture bound")};
     if (dts) {
@@ -719,7 +719,7 @@ void VideoEncoderState::Publish(VideoEncoderBackendOutput value, std::uint64_t g
     struct Storage { std::shared_ptr<Credit> credit; BufferReference bytes; };
     auto storage = std::make_shared<Storage>(Storage{timing.credit, packet->data});
     packet->data = BufferReference(storage->bytes.AsBytes(), storage);
-    packet->pts = timing.pts; packet->duration = timing.duration; packet->key_frame = picture.Value().key_frame;
+    packet->pts = timing.pts; packet->duration = timing.duration; packet->key_frame = picture->key_frame;
     if (prores) packet->dts = timing.pts;
     output_.push_back(std::move(*packet)); wake_pending_ = true;
   } else {
