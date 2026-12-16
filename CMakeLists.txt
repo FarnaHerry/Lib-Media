@@ -17,9 +17,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
-if (HUXERUI_PROJECT_PLAN_ONLY)
-    return()
-endif ()
 
 file(GLOB_RECURSE LIBRARY_SOURCE_FILES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
@@ -74,22 +71,22 @@ endif ()
 huxerui_add_library(huxerui_media
         SOURCES
             ${LIBRARY_SOURCE_FILES}
-        RESOURCES
-            resources
-        RESOURCE_NAMESPACE
-            media
+        PUBLIC_INCLUDES
+            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+            "$<INSTALL_INTERFACE:include>"
 )
 
 add_library(HuxerUI::Media ALIAS huxerui_media)
+
+huxerui_add_resources(huxerui_media
+        ROOT resources
+        NAMESPACE media
+)
 
 if (HUXERUI_LIBRARY_GRAPH_ONLY)
     return()
 endif ()
 
-target_include_directories(huxerui_media PUBLIC
-        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-        "$<INSTALL_INTERFACE:include>"
-)
 target_include_directories(huxerui_media PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 option(HUXERUI_MEDIA_ENABLE_AOM "Use libaom for CPU AV1 encoding and ten-bit decoding when available" OFF)
