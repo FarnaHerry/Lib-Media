@@ -111,7 +111,8 @@ return MediaLibraryPicker({
 });
 ```
 
-The picker inherits the host HuxerUI theme and locale, with English and Simplified Chinese strings. Set
+The picker inherits the host HuxerUI theme and locale, with built-in English, Simplified and Traditional Chinese,
+Japanese, Korean, and Thai strings. Set
 `options.style` to override its top app bar, confirmation or auxiliary button style, or selection colors. An
 explicit `TopAppBarStyle` or `ButtonStyle` supplies the complete style for that role. Selection badge colors default
 to `primary` and `on_primary`, and the outline defaults to the resolved badge background. Wrap the picker in a
@@ -136,9 +137,10 @@ Use `READ_EXTERNAL_STORAGE` with a maximum SDK of 32 for older devices, `READ_ME
 `READ_MEDIA_VIDEO` for the relevant Android 13+ media types, and `READ_MEDIA_VISUAL_USER_SELECTED` for
 Android 14+ reselection. iOS requires `NSPhotoLibraryUsageDescription`. Set
 `PHPhotoLibraryPreventAutomaticLimitedAccessAlert` when using the component's explicit management action.
-The component requests authorization from a user action and presents the accessible subset in limited mode.
-On Android 14 and later, the mixed photo and video picker offers separate **Photo access** and **Video access**
-actions for granting access or managing the selected items for each media type.
+The component requests authorization from a single primary action and presents the accessible subset with a compact
+**Manage** bar in limited mode. On Android, granting full access in the mixed photo and video picker requests both
+media permissions together, while **Manage** in limited mode on Android 14 and later offers **Photo access** and
+**Video access** reselection when both types use selected-items access.
 The system picker and add-only save flows retain their respective authorization requirements.
 
 `MediaLibrary::CapabilitiesAsync()` reports browsing support in `can_browse` independently of read permission

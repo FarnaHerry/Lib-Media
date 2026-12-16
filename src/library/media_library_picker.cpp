@@ -75,20 +75,52 @@ ImageVariant Icon(PickerIcon kind) {
 
 ButtonStyle DefaultPickerButton(ButtonStyle style, bool primary, const ThemeSpec& theme) {
   const auto& colors = theme.colors;
-  style.background = primary ? colors.primary : colors.surface_container_high;
-  style.label_style.foreground = primary ? colors.on_primary : colors.on_surface;
+  style.background = primary ? colors.primary : colors.secondary_container;
+  style.label_style.foreground = primary ? colors.on_primary : colors.on_secondary_container;
+  style.label_style.font = style.label_style.font.WithWeight(FontWeight::Medium);
   style.disabled_background = colors.surface_container_highest;
   style.disabled_label = colors.on_surface_variant;
-  style.minimum_height = 44;
+  style.minimum_height = 40;
   style.padding = EdgeInsets::Symmetric(20, 8);
-  style.corner_radii = CornerRadii(theme.shapes.small);
+  style.corner_radii = CornerRadii(theme.shapes.full);
   return style;
 }
 
-View PickerButton(StringVariant label, std::function<void()> action, bool enabled, const ButtonStyle& style) {
+ButtonStyle AuthorizationButtonStyle(const MediaLibraryPickerStyle& style, const ButtonStyle& inherited,
+                                     const ThemeSpec& theme) {
+  if (style.secondary_button) return *style.secondary_button;
+  auto button = DefaultPickerButton(inherited, true, theme);
+  button.minimum_width = 148;
+  button.minimum_height = 44;
+  button.padding = EdgeInsets::Symmetric(28, 10);
+  return button;
+}
+
+ButtonStyle ManageButtonStyle(const MediaLibraryPickerStyle& style, const ButtonStyle& inherited,
+                              const ThemeSpec& theme) {
+  if (style.secondary_button) return *style.secondary_button;
+  const auto& colors = theme.colors;
+  auto disabled_background = colors.primary_container;
+  disabled_background.alpha *= theme.interactions.disabled_opacity;
+  auto button = inherited;
+  button.background = colors.primary_container;
+  button.label_style.foreground = colors.on_primary_container;
+  button.label_style.font = button.label_style.font.WithSize(13.0F).WithWeight(FontWeight::Medium);
+  button.disabled_background = disabled_background;
+  button.disabled_label = colors.on_surface_variant;
+  button.minimum_height = 32;
+  button.padding = EdgeInsets::Symmetric(14, 5);
+  button.corner_radii = CornerRadii(theme.shapes.full);
+  return button;
+}
+
+View PickerButton(StringVariant label, std::function<void()> action, bool enabled, const ButtonStyle& style,
+                  std::optional<ViewHandle> handle = std::nullopt) {
   ThemeDefinition override;
   override.Set(style);
-  return Theme(std::move(override), Button(std::move(label)).OnClick(std::move(action)).With(Enabled{enabled}));
+  auto button = Button(std::move(label)).OnClick(std::move(action)).With(Enabled{enabled});
+  if (handle) button = std::move(button).With(*handle);
+  return Theme(std::move(override), std::move(button));
 }
 
 struct SelectionColors {
@@ -195,14 +227,22 @@ struct Access {
   static bool Readable(PermissionStatus value) {
     return value == PermissionStatus::Granted || value == PermissionStatus::Limited;
   }
+  static bool Blocked(PermissionStatus value) {
+    return value == PermissionStatus::PermanentlyDenied || value == PermissionStatus::Restricted;
+  }
   static bool CanRequest(PermissionStatus value) {
     return value != PermissionStatus::Granted && value != PermissionStatus::Unavailable;
   }
+  static bool CanPromptInitial(PermissionStatus value) {
+    return value == PermissionStatus::NotDetermined || value == PermissionStatus::Denied ||
+        value == PermissionStatus::Provisional;
+  }
   bool Readable() const { return Readable(photos) || Readable(videos); }
   bool Limited() const { return photos == PermissionStatus::Limited || videos == PermissionStatus::Limited; }
-  bool NeedsSettings() const {
-    return photos == PermissionStatus::PermanentlyDenied || videos == PermissionStatus::PermanentlyDenied ||
-        photos == PermissionStatus::Restricted || videos == PermissionStatus::Restricted;
+  bool NeedsSettings(MediaFilter filter) const {
+    if (filter == MediaFilter::Images) return Blocked(photos);
+    if (filter == MediaFilter::Videos) return Blocked(videos);
+    return !CanPromptInitial(photos) && !CanPromptInitial(videos) && (Blocked(photos) || Blocked(videos));
   }
 };
 
@@ -731,22 +771,42 @@ struct PickerActions {
       }
 #endif
       const auto access = state.access;
-      auto request = [application = actions.application](Permission permission, PermissionStatus status) -> Task<void> {
-        if (status == PermissionStatus::PermanentlyDenied || status == PermissionStatus::Restricted)
+      auto request = [application = actions.application](Permission permission,
+                                                         PermissionStatus status) -> Task<PermissionStatus> {
+        if (Access::Blocked(status)) {
           co_await application.OpenPermissionSettingsAsync(permission);
-        else if (Access::CanRequest(status))
-          co_await application.RequestPermissionAsync(permission);
+          co_return status;
+        }
+        if (Access::CanRequest(status)) co_return co_await application.RequestPermissionAsync(permission);
+        co_return status;
       };
-      if (requested != MediaFilter::Videos) co_await request(Permission::PhotosRead, access.photos);
-      if (requested == MediaFilter::Videos) {
+      if (requested == MediaFilter::Images) {
+        co_await request(Permission::PhotosRead, access.photos);
+      } else if (requested == MediaFilter::Videos) {
         co_await request(Permission::VideosRead, access.videos);
-      }
+      } else {
+        if (Access::CanPromptInitial(access.photos)) {
+          const auto photo_status = co_await actions.application.RequestPermissionAsync(Permission::PhotosRead);
 #if defined(__ANDROID__)
-      else if (requested == MediaFilter::ImagesAndVideos) {
-        const auto status = co_await actions.application.CheckPermissionAsync(Permission::VideosRead);
-        co_await request(Permission::VideosRead, status);
-      }
+          if (photo_status == PermissionStatus::Granted) {
+            const auto video_status = co_await actions.application.CheckPermissionAsync(Permission::VideosRead);
+            if (Access::CanPromptInitial(video_status))
+              co_await actions.application.RequestPermissionAsync(Permission::VideosRead);
+          }
+#else
+          (void)photo_status;
 #endif
+        } else if (Access::CanPromptInitial(access.videos)) {
+          co_await actions.application.RequestPermissionAsync(Permission::VideosRead);
+        } else if (access.NeedsSettings(MediaFilter::ImagesAndVideos)) {
+          co_await actions.application.OpenPermissionSettingsAsync(
+              Access::Blocked(access.photos) ? Permission::PhotosRead : Permission::VideosRead);
+        } else if (access.photos == PermissionStatus::Limited) {
+          co_await request(Permission::PhotosRead, access.photos);
+        } else if (access.videos == PermissionStatus::Limited) {
+          co_await request(Permission::VideosRead, access.videos);
+        }
+      }
       state.requesting_access = false;
       actions.Refresh();
     });
@@ -907,19 +967,23 @@ View PickerState(View illustration, StringVariant title, std::optional<StringVar
                  View action, const ThemeSpec& theme) {
   return Column {
     illustration,
-    Text(std::move(title), TextRole::Title).Align(TextAlign::Center),
-    detail ? View(Text(*detail).Align(TextAlign::Center).With(Foreground(theme.colors.on_surface_variant))) : View{},
-    action,
+    Column {
+      Text(std::move(title), TextRole::Title).Align(TextAlign::Center),
+      detail ? View(Text(*detail).Align(TextAlign::Center)
+                        .With(Frame{.max_width = 320.0F}, Foreground(theme.colors.on_surface_variant)))
+             : View{},
+    }.With(CrossAlign(CrossAxisAlignment::Center), Spacing(6)),
+    action ? View(Stack { std::move(action) }.With(Padding(EdgeInsets{.top = 4}))) : View{},
   }.With(MainAlign(MainAxisAlignment::Center), CrossAlign(CrossAxisAlignment::Center),
-         Padding(24), Spacing(12), Semantics{.live_region = SemanticLiveRegion::Polite});
+         Padding(24), Spacing(16), Semantics{.live_region = SemanticLiveRegion::Polite});
 }
 
 View StateIcon(const ThemeSpec& theme) {
   return Stack {
     Image(Icon(PickerIcon::Library)).Tint(theme.colors.on_primary_container)
-        .With(Frame{.width = 26, .height = 26}),
-  }.With(Frame{.width = 56, .height = 56}, Background(theme.colors.primary_container),
-         Align(HorizontalAlignment::Center, VerticalAlignment::Center), CornerRadius(theme.shapes.large),
+        .With(Frame{.width = 28, .height = 28}),
+  }.With(Frame{.width = 64, .height = 64}, Background(theme.colors.primary_container),
+         Align(HorizontalAlignment::Center, VerticalAlignment::Center), CornerRadius(20.0F),
          Semantics{.hidden = true});
 }
 
@@ -1083,17 +1147,23 @@ View PickerContent(MediaLibraryPickerOptions options) {
   auto scroll = UseScrollController();
   auto tasks = UseTaskScope();
   auto popup = UsePopup();
+  auto menu = UseMenu();
   auto anchor = UseViewHandle();
   auto album_button_focus = UseViewHandle();
+  auto manage_anchor = UseViewHandle();
   auto popup_id = UseState(std::optional<LayerId>{});
+  auto manage_menu_id = UseState(std::optional<LayerId>{});
   auto popup_open = UseState(false);
   auto picker_size = UseState(Size{});
   auto bar_size = UseState(Size{});
   const auto theme = UseTheme();
   const auto& picker_style = UseEnvironment<MediaLibraryPickerStyle>();
-  const auto secondary_button = SecondaryButtonStyle(picker_style, UseEnvironment<ButtonStyle>(), theme);
+  const auto inherited_button = UseEnvironment<ButtonStyle>();
+  const auto secondary_button = SecondaryButtonStyle(picker_style, inherited_button, theme);
+  const auto auth_button = AuthorizationButtonStyle(picker_style, inherited_button, theme);
+  const auto manage_button = ManageButtonStyle(picker_style, inherited_button, theme);
   const auto confirm_button = picker_style.confirm_button.value_or(
-      DefaultPickerButton(UseEnvironment<ButtonStyle>(), true, theme));
+      DefaultPickerButton(inherited_button, true, theme));
   const auto badge_background = picker_style.selection_badge_background.value_or(theme.colors.primary);
   const SelectionColors selection_colors{picker_style.selection_outline.value_or(badge_background), badge_background,
       picker_style.selection_badge_foreground.value_or(theme.colors.on_primary)};
@@ -1120,9 +1190,13 @@ View PickerContent(MediaLibraryPickerOptions options) {
     return [session = actions.session] { session->retired = true; };
   });
   const auto layer = popup_id.Get();
+  const auto menu_layer = manage_menu_id.Get();
   Lifecycle([popup, layer] {
     return [popup, layer] { if (layer) popup.Dismiss(*layer); };
   }, layer);
+  Lifecycle([menu, menu_layer] {
+    return [menu, menu_layer] { if (menu_layer) menu.Dismiss(*menu_layer); };
+  }, menu_layer);
   const auto dismiss_albums = [popup_open] { popup_open = false; };
   const auto albums_dismissed = [popup_id, album_button_focus, tasks] {
     popup_id = std::nullopt;
@@ -1132,7 +1206,7 @@ View PickerContent(MediaLibraryPickerOptions options) {
     if (actions.session->finished || actions.session->retired) return;
     if (actions.application.LifecycleState() != ApplicationLifecycleState::Background) actions.Refresh();
   }, columns, row_stride);
-  application.OnLifecycleChanged([actions, popup, popup_id, dismiss_albums](ApplicationLifecycleState value) {
+  application.OnLifecycleChanged([actions, popup, popup_id, menu, manage_menu_id, dismiss_albums](ApplicationLifecycleState value) {
     if (value == ApplicationLifecycleState::Background && !actions.session->finished) {
       auto& state = *actions.session;
       state.page.Cancel();
@@ -1140,6 +1214,8 @@ View PickerContent(MediaLibraryPickerOptions options) {
       state.album_switch.Cancel();
       if (const auto layer = popup_id.Get()) popup.Dismiss(*layer);
       popup_id = std::nullopt;
+      if (const auto active_menu = manage_menu_id.Get()) menu.Dismiss(*active_menu);
+      manage_menu_id = std::nullopt;
       dismiss_albums();
       if (!state.preview_open) actions.ClearPreview();
       if (state.submitting) actions.CancelConfirmation();
@@ -1178,18 +1254,7 @@ View PickerContent(MediaLibraryPickerOptions options) {
                      selection_colors).Key(asset.id.value);
   }).Columns(GridColumns::Fixed(columns)).RowExtent(cell_extent).ColumnSpacing(spacing).RowSpacing(spacing)
     .CacheExtent(grid_prefetch_rows * row_stride).Controller(scroll);
-  const bool split_access = options.filter == MediaFilter::ImagesAndVideos && HasSeparateMediaPermissions();
   const auto request_access = [actions] { actions.RequestAccess(actions.filter); };
-  const bool change_photos = Access::CanRequest(state.access.photos);
-  const bool change_videos = Access::CanRequest(state.access.videos);
-  const auto access_buttons = [&](bool enabled) -> View {
-    return Flow {
-      change_photos ? PickerButton(labels::picker_photo_access,
-          [actions] { actions.RequestAccess(MediaFilter::Images); }, enabled, secondary_button) : View{},
-      change_videos ? PickerButton(labels::picker_video_access,
-          [actions] { actions.RequestAccess(MediaFilter::Videos); }, enabled, secondary_button) : View{},
-    }.With(Spacing(8));
-  };
   auto body = View{};
   if (state.checking) {
     body = PickerState(ProgressCircle(), labels::picker_loading, {}, {}, theme);
@@ -1201,9 +1266,8 @@ View PickerContent(MediaLibraryPickerOptions options) {
   } else if (!state.access.Readable()) {
     body = PickerState(state.requesting_access ? View(ProgressCircle()) : StateIcon(theme),
         labels::picker_permission_title, labels::picker_permission_detail,
-        split_access ? access_buttons(!state.requesting_access)
-                     : PickerButton(state.access.NeedsSettings() ? labels::picker_open_settings : labels::picker_allow_access,
-                           request_access, !state.requesting_access, secondary_button), theme);
+        PickerButton(state.access.NeedsSettings(options.filter) ? labels::picker_open_settings : labels::picker_allow_access,
+                     request_access, !state.requesting_access, auth_button), theme);
   } else if (state.assets.empty()) {
     body = PickerState(StateIcon(theme), labels::picker_empty, labels::picker_empty_detail, {}, theme);
   }
@@ -1279,19 +1343,48 @@ View PickerContent(MediaLibraryPickerOptions options) {
   navigation.Set(bar_style).Set(icon_style);
   auto confirm = [actions, completed = std::move(options.on_confirm)] { actions.Confirm(completed); };
   const bool manage_access = interactive && !state.preview && !state.requesting_access;
+  const bool split_limited = options.filter == MediaFilter::ImagesAndVideos && HasSeparateMediaPermissions() &&
+      state.access.photos == PermissionStatus::Limited && state.access.videos == PermissionStatus::Limited;
+  const auto single_limited_filter = state.access.photos == PermissionStatus::Limited ? MediaFilter::Images
+      : state.access.videos == PermissionStatus::Limited ? MediaFilter::Videos : options.filter;
+  auto open_manage = [actions, menu, manage_anchor, manage_menu_id, split_limited, single_limited_filter] {
+    if (actions.session->preview || actions.session->requesting_access || actions.session->finished) return;
+    if (!split_limited) {
+      actions.RequestAccess(single_limited_filter);
+      return;
+    }
+    if (const auto active = manage_menu_id.Get()) {
+      if (menu.Dismiss(*active)) {
+        manage_menu_id = std::nullopt;
+        return;
+      }
+    }
+    MenuOptions menu_options;
+    menu_options.placement = {AnchorSide::Below, AnchorAlignment::End};
+    manage_menu_id = menu.Show(manage_anchor, {
+        MenuItem(labels::picker_photo_access, [actions, manage_menu_id] {
+          manage_menu_id = std::nullopt;
+          actions.RequestAccess(MediaFilter::Images);
+        }),
+        MenuItem(labels::picker_video_access, [actions, manage_menu_id] {
+          manage_menu_id = std::nullopt;
+          actions.RequestAccess(MediaFilter::Videos);
+        }),
+    }, menu_options);
+  };
   View access_banner;
-  if (ready && split_access && (change_photos || change_videos)) {
+  if (ready && state.access.Limited()) {
     access_banner = Column {
-      state.access.Limited() ? View(Text(labels::picker_limited, TextRole::Label)
-          .With(Foreground(theme.colors.on_surface_variant))) : View{},
-      access_buttons(manage_access),
-    }.With(Padding(EdgeInsets::Symmetric(16, 4)), Spacing(4), Background(theme.colors.surface_container_low));
-  } else if (ready && state.access.Limited()) {
-    access_banner = Row {
-      Text(labels::picker_limited, TextRole::Label).With(Grow(), Foreground(theme.colors.on_surface_variant)),
-      PickerButton(labels::picker_manage, request_access, manage_access, secondary_button),
-    }.With(Padding(EdgeInsets::Symmetric(16, 4)), Spacing(8), CrossAlign(CrossAxisAlignment::Center),
-           Background(theme.colors.surface_container_low));
+      Row {
+        Text(labels::picker_limited, TextRole::Label)
+            .LineLimit(1)
+            .Overflow(TextOverflow::Ellipsis)
+            .With(Grow(), Foreground(theme.colors.on_surface_variant)),
+        PickerButton(labels::picker_manage, open_manage, manage_access, manage_button, manage_anchor),
+      }.With(Padding(EdgeInsets::Symmetric(16, 6)), Spacing(12), CrossAlign(CrossAxisAlignment::Center),
+             Background(theme.colors.surface_container_highest)),
+      Divider(),
+    }.With(CrossAlign(CrossAxisAlignment::Stretch));
   }
   return Column {
     Theme(navigation, TopAppBar(title, back_button, std::move(bar_actions)).With(anchor, ObserveSize{bar_size})),
