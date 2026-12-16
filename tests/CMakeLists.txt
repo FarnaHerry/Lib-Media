@@ -150,6 +150,12 @@ if (WIN32)
     target_include_directories(media_windows_video PRIVATE "${PROJECT_SOURCE_DIR}/src"
             "${PROJECT_SOURCE_DIR}/platform/windows/src")
     add_test(NAME media_windows_video_geometry COMMAND media_windows_video)
+    add_test(NAME media_windows_video_playback COMMAND media_windows_video
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/container/preview-avc-aac.mp4")
+    add_test(NAME media_windows_video_ui_starvation COMMAND media_windows_video --ui-animation
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/container/preview-avc-aac.mp4")
+    set_tests_properties(media_windows_video_playback media_windows_video_ui_starvation
+            PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
 
     add_executable(media_windows_smoke windows_smoke.cpp)
     target_compile_definitions(media_windows_smoke PRIVATE NOMINMAX)

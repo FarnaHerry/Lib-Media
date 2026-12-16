@@ -29,7 +29,10 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 constexpr UINT media_message = WM_APP + 147;
-constexpr UINT_PTR frame_timer_id = 1;
+constexpr UINT frame_pump_message = WM_APP + 148;
+// Use 15 ms (just under Windows' 15.625 ms default timer tick) with zero coalescing window so 60 fps playback does not
+// quantize down to ~32 fps when default timer resolution is active.
+constexpr DWORD frame_pump_period_ms = 15;
 constexpr wchar_t dispatch_class[] = L"HuxerUI.MediaPlayer.Dispatch";
 
 std::wstring Wide(const std::string& text) {
@@ -51,7 +54,21 @@ void Require(HRESULT result) {
 
 struct CallbackTarget {
   std::atomic<HWND> window{nullptr};
+  std::atomic<std::uint64_t> cookie{0};
+  std::atomic<bool> frame_pump_pending{false};
 };
+
+VOID CALLBACK FrameTimerCallback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER) {
+  auto* target = static_cast<CallbackTarget*>(context);
+  if (target->frame_pump_pending.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  const HWND window = target->window.load(std::memory_order_acquire);
+  const std::uint64_t cookie = target->cookie.load(std::memory_order_acquire);
+  if (!window || !PostMessageW(window, frame_pump_message, static_cast<WPARAM>(cookie), 0)) {
+    target->frame_pump_pending.store(false, std::memory_order_release);
+  }
+}
 
 class EngineNotify final
     : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
@@ -65,7 +82,7 @@ public:
       SetEvent(reinterpret_cast<HANDLE>(parameter));
       return S_OK;
     }
-    if (auto window = target->window.load()) {
+    if (auto window = target->window.load(std::memory_order_acquire)) {
       PostMessageW(window, media_message, static_cast<WPARAM>(cookie), static_cast<LPARAM>(event));
     }
     return S_OK;
@@ -100,6 +117,8 @@ public:
 
   void OnEvent(DWORD event);
 
+  void OnFrameTimer(std::uint64_t timer_cookie);
+
   void PumpFrame(bool force);
 
   HWND dispatch_window = nullptr;
@@ -109,6 +128,8 @@ private:
   void EnsureEngine();
 
   void UpdateFrameTimer();
+
+  void DestroyFrameTimer() noexcept;
 
   void Error(HRESULT result, MediaErrorCode code, bool fatal, const char* operation = "media operation");
 
@@ -132,6 +153,7 @@ private:
   bool buffering_ = false;
   bool output_failed_ = false;
   bool frame_timer_running_ = false;
+  PTP_TIMER frame_timer_ = nullptr;
   double volume_ = 1.0;
   double rate_ = 1.0;
   bool muted_ = false;
@@ -156,8 +178,8 @@ LRESULT CALLBACK DispatchProcedure(HWND window, UINT message, WPARAM wparam, LPA
     player->OnEvent(static_cast<DWORD>(lparam));
     return 0;
   }
-  if (message == WM_TIMER && wparam == frame_timer_id && player) {
-    player->PumpFrame(false);
+  if (message == frame_pump_message && player) {
+    player->OnFrameTimer(static_cast<std::uint64_t>(wparam));
     return 0;
   }
   return DefWindowProcW(window, message, wparam, lparam);
@@ -184,18 +206,23 @@ WindowsPlayer::WindowsPlayer(MediaPlayerOptions options)
   if (!dispatch_window) {
     throw std::runtime_error("HuxerUI media dispatch window creation failed");
   }
-  callback_target_->window = dispatch_window;
+  callback_target_->window.store(dispatch_window, std::memory_order_release);
 }
 
 WindowsPlayer::~WindowsPlayer() {
-  callback_target_->window = nullptr;
+  callback_target_->window.store(nullptr, std::memory_order_release);
+  DestroyFrameTimer();
   Clear();
   if (engine_) {
     engine_->Shutdown();
     engine_.Reset();
   }
   staging_surface_.Reset();
-  DestroyWindow(dispatch_window);
+  if (dispatch_window) {
+    SetWindowLongPtrW(dispatch_window, GWLP_USERDATA, 0);
+    DestroyWindow(dispatch_window);
+    dispatch_window = nullptr;
+  }
   if (started_) {
     MFShutdown();
   }
@@ -232,6 +259,7 @@ void WindowsPlayer::EnsureEngine() {
   }
   static std::atomic<std::uint64_t> next_cookie{1};
   cookie = next_cookie++;
+  callback_target_->cookie.store(cookie, std::memory_order_release);
   ComPtr<IMFAttributes> attributes;
   Require(MFCreateAttributes(&attributes, 3));
   auto notify = Microsoft::WRL::Make<EngineNotify>();
@@ -328,21 +356,59 @@ void WindowsPlayer::Clear() noexcept {
   }
 }
 
+void WindowsPlayer::DestroyFrameTimer() noexcept {
+  if (frame_timer_) {
+    SetThreadpoolTimer(frame_timer_, nullptr, 0, 0);
+    WaitForThreadpoolTimerCallbacks(frame_timer_, TRUE);
+    CloseThreadpoolTimer(frame_timer_);
+    frame_timer_ = nullptr;
+  }
+  frame_timer_running_ = false;
+}
+
 void WindowsPlayer::UpdateFrameTimer() {
-  const bool need = engine_ && ready_ && engine_->HasVideo() && (play_intent_ || seeking_ || !first_frame_);
+  const bool need =
+      engine_ && ready_ && engine_->HasVideo() && !output_failed_ && (play_intent_ || seeking_ || !first_frame_);
   if (need == frame_timer_running_) {
     return;
   }
   if (need) {
-    SetTimer(dispatch_window, frame_timer_id, 16, nullptr);
+    if (!frame_timer_) {
+      frame_timer_ = CreateThreadpoolTimer(FrameTimerCallback, callback_target_.get(), nullptr);
+      if (!frame_timer_) {
+        Error(HRESULT_FROM_WIN32(GetLastError()), MediaErrorCode::Output, true, "video frame timer setup");
+        return;
+      }
+    }
+    ULARGE_INTEGER due{};
+    due.QuadPart = static_cast<ULONGLONG>(-static_cast<LONGLONG>(frame_pump_period_ms) * 10000LL);
+    FILETIME due_time{due.LowPart, due.HighPart};
+    SetThreadpoolTimer(frame_timer_, &due_time, frame_pump_period_ms, 0);
     frame_timer_running_ = true;
   } else {
-    KillTimer(dispatch_window, frame_timer_id);
+    if (frame_timer_) {
+      SetThreadpoolTimer(frame_timer_, nullptr, 0, 0);
+      WaitForThreadpoolTimerCallbacks(frame_timer_, TRUE);
+    }
     frame_timer_running_ = false;
   }
 }
 
+void WindowsPlayer::OnFrameTimer(std::uint64_t timer_cookie) {
+  callback_target_->frame_pump_pending.store(false, std::memory_order_release);
+  if (timer_cookie != cookie || !frame_timer_running_) {
+    return;
+  }
+  PumpFrame(false);
+}
+
 void WindowsPlayer::Error(HRESULT result, MediaErrorCode code, bool fatal, const char* operation) {
+  if (fatal) {
+    play_intent_ = false;
+    seeking_ = false;
+    output_failed_ = true;
+    UpdateFrameTimer();
+  }
   if (!emit) {
     return;
   }
@@ -432,8 +498,8 @@ void WindowsPlayer::OnEvent(DWORD event) {
     }
     ready_ = true;
     Send(PlayerEventKind::Ready);
-    UpdateFrameTimer();
     PumpFrame(true);
+    UpdateFrameTimer();
     break;
   case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
   case MF_MEDIA_ENGINE_EVENT_LOADEDDATA:
@@ -463,8 +529,8 @@ void WindowsPlayer::OnEvent(DWORD event) {
       pending_start_position_ = MediaTime{};
       ready_ = true;
       Send(PlayerEventKind::Ready);
-      UpdateFrameTimer();
       PumpFrame(true);
+      UpdateFrameTimer();
       break;
     }
     seeking_ = false;
@@ -539,6 +605,7 @@ void WindowsPlayer::Seek(MediaTime position, MediaSeekMode, std::uint64_t seek_i
     const auto result = engine_->SetCurrentTime(position.count());
     if (FAILED(result)) {
       seeking_ = false;
+      UpdateFrameTimer();
       Error(result, MediaErrorCode::SeekFailed, false);
     }
   }
