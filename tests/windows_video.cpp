@@ -13,8 +13,9 @@ using namespace huxerui::media::detail;
 namespace {
 
 void Check(bool condition, const char* message) {
-  if (!condition)
+  if (!condition) {
     throw std::runtime_error(message);
+  }
 }
 
 void Geometry() {
@@ -58,39 +59,21 @@ void Playback(const std::filesystem::path& file) {
   Check(std::filesystem::is_regular_file(file), "Video file does not exist");
   std::deque<std::function<void()>> queue;
   auto state =
-      std::make_shared<PlayerState>([&](std::function<void()> callback) { queue.push_back(std::move(callback)); });
-  auto player = PlayerAccess::Create(state);
-  auto factory = CreateWindowsVideoFactory();
-  HWND parent = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"MediaPlayer video test", WS_POPUP,
-                                -10000, -10000, 2500, 1000, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-  Check(parent != nullptr, "Test host window creation failed");
-  std::shared_ptr<VideoWindow> view;
-  bool bound = false;
-  const auto cleanup = [&] {
-    if (bound)
-      factory.disconnect(*view, player);
-    if (view)
-      factory.dispose(*view);
-    state->Detach();
-    DestroyWindow(parent);
-  };
+      std::make_shared<PlayerImpl>([&](std::function<void()> callback) { queue.push_back(std::move(callback)); });
+  auto player = InternalAccess::WrapPlayer(state);
   try {
     state->Attach(CreateWindowsPlayer());
-    view = factory.create(parent, {}, {});
-    factory.connect(*view, player);
-    bound = true;
-    SetWindowPos(factory.view(view), nullptr, 0, 0, 2500, 390, SWP_NOZORDER | SWP_NOACTIVATE);
-    ShowWindow(parent, SW_SHOWNOACTIVATE);
-    bool failed = false, ended = false;
-    state->error_handlers.emplace(1, [&](const MediaError& error) {
+    bool failed = false;
+    bool ended = false;
+    bool first_frame = false;
+    auto err_sub = player.SubscribeError([&](const MediaError& error) {
       std::cerr << error.message << " (" << error.platform_code << ")\n";
       failed = true;
     });
-    state->ended_handlers.emplace(1, [&] { ended = true; });
-    Check(player.SetMuted(true) && player.Load(MediaSource(File(file.u8string()))) && player.Play(),
+    auto ended_sub = player.SubscribeEnded([&] { ended = true; });
+    auto first_sub = player.SubscribeFirstFrame([&] { first_frame = true; });
+    Check(player.SetMuted(true) && player.Prepare(MediaSource(File(file.u8string()))) && player.Play(),
           "Video playback commands rejected");
-    const std::array fits{ImageFit::Contain, ImageFit::Cover, ImageFit::Fill, ImageFit::None, ImageFit::ScaleDown};
-    std::size_t rendered = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
     while (!ended && !failed && std::chrono::steady_clock::now() < deadline) {
       MSG message;
@@ -104,24 +87,14 @@ void Playback(const std::filesystem::path& file) {
         callback();
       }
       state->Poll();
-      // Render clears dirty only after both platform frame transfer and presentation succeed.
-      if (!view->dirty && rendered < fits.size()) {
-        std::cout << "Platform frame transfer/presentation passed for fit " << static_cast<int>(fits[rendered]) << '\n';
-        ++rendered;
-        if (rendered < fits.size()) {
-          factory.update(*view, {.fit = fits[rendered]});
-          SetWindowPos(factory.view(view), nullptr, 0, 0, rendered % 2 ? 681 : 2500, rendered % 2 ? 391 : 390,
-                       SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-      }
       MsgWaitForMultipleObjectsEx(0, nullptr, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
-    Check(!failed && ended && rendered == fits.size() && player.Snapshot().has_video == true,
-          "Platform video playback did not render every fit and finish naturally");
-    cleanup();
-    std::cout << "Windows platform video playback, resized output, and natural end passed\n";
+    Check(!failed && ended && first_frame && player.Status().has_video == true && player.VideoTexture() != nullptr,
+          "Platform video playback did not publish an ExternalTexture frame and finish naturally");
+    state->Detach();
+    std::cout << "Windows ExternalTexture video playback and natural end passed\n";
   } catch (...) {
-    cleanup();
+    state->Detach();
     throw;
   }
 }
@@ -131,8 +104,9 @@ void Playback(const std::filesystem::path& file) {
 int wmain(int argc, wchar_t** argv) {
   try {
     Geometry();
-    if (argc > 1)
+    if (argc > 1) {
       Playback(std::filesystem::path(argv[1]));
+    }
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

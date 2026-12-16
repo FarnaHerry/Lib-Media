@@ -376,12 +376,12 @@ View AssetPreview(MediaLibrary library, MediaAsset asset, std::shared_ptr<Thumbn
     if (!active || busy.Get()) return;
     progress = std::nullopt;
     if (loaded.Get()) {
-      const auto snapshot = player.Snapshot();
-      if (snapshot.status == MediaPlayerStatus::Failed) {
+      const auto current_status = player.Status();
+      if (current_status.phase == MediaPlaybackPhase::Failed) {
         player.Clear();
         loaded = false;
       } else {
-        if (snapshot.play_when_ready) player.Pause();
+        if (current_status.play_when_ready) player.Pause();
         else player.Play();
         return;
       }
@@ -394,7 +394,7 @@ View AssetPreview(MediaLibrary library, MediaAsset asset, std::shared_ptr<Thumbn
       busy = false;
       progress = std::nullopt;
       if (result.Succeeded()) {
-        if (player.Load(MediaSource(std::move(result).Value()))) {
+        if (player.Prepare(MediaSource(std::move(result).Value()))) {
           loaded = true;
           if (application.LifecycleState() == ApplicationLifecycleState::Active) player.Play();
         } else status = labels::picker_playback_error;
@@ -421,9 +421,8 @@ View AssetPreview(MediaLibrary library, MediaAsset asset, std::shared_ptr<Thumbn
     zoom = value;
   };
   auto visual = active && loaded.Get() ? View(Stack {
+      texture ? View(Image(texture).Fit(ImageFit::Contain)) : View{},
       VideoSurface(player),
-      // The player surface is display-only here; the pager owns touch input over the video.
-      Spacer().On<ViewEvents::Pointer>([](const PointerEvent&) {}),
     }.With(Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch))) : video && texture
       ? View(Image(texture).Fit(ImageFit::Contain))
       : View(Canvas([=](PaintContext& paint, Size size) {
@@ -448,13 +447,15 @@ View AssetPreview(MediaLibrary library, MediaAsset asset, std::shared_ptr<Thumbn
           updateZoom(zoom->scale > 1.0F ? 1.0F / zoom->scale : 2.0F, event.position, {});
         });
   }
-  const auto playbackState = player.Snapshot();
-  const auto& current = playbackState.progress;
-  const bool playing = playbackState.play_when_ready;
+  auto playback_progress = UseState(MediaPlaybackProgress{});
+  player.OnProgress([playback_progress](const MediaPlaybackProgress& value) { playback_progress = value; });
+  const auto playback_status = player.Status();
+  const auto& current = playback_progress.Get();
+  const bool playing = playback_status.play_when_ready;
   auto position = [](MediaTime value) {
     return DurationLabel(std::chrono::duration_cast<std::chrono::milliseconds>(value));
   };
-  const auto duration = current.duration ? std::optional(position(*current.duration))
+  const auto duration = playback_status.duration ? std::optional(position(*playback_status.duration))
       : asset.duration ? std::optional(DurationLabel(*asset.duration)) : std::nullopt;
   auto play_button = IconButton(Icon(playing ? PickerIcon::Pause : PickerIcon::Play),
       playing ? labels::picker_pause : labels::picker_play).OnClick(play).With(Enabled{!busy.Get()});
@@ -469,11 +470,11 @@ View AssetPreview(MediaLibrary library, MediaAsset asset, std::shared_ptr<Thumbn
       Theme(control_style, play_button),
       Text(position(current.position), TextRole::Label),
       Slider(seek_draft->value_or(static_cast<float>(current.position.count())))
-          .Range(0.0F, static_cast<float>(std::max(0.01, current.duration.value_or(MediaTime{}).count())))
+          .Range(0.0F, static_cast<float>(std::max(0.01, playback_status.duration.value_or(MediaTime{}).count())))
           .OnChanged([seek_draft](float value) { seek_draft = value; })
           .OnCommitted([=](float value) { player.SeekTo(MediaTime(value)); seek_draft = std::nullopt; })
           .OnCanceled([seek_draft] { seek_draft = std::nullopt; })
-          .With(Grow(), Enabled{playbackState.seekability == MediaSeekability::Seekable && current.duration.has_value()},
+          .With(Grow(), Enabled{playback_status.seekability == MediaSeekability::Seekable && playback_status.duration.has_value()},
                 Semantics{.label = labels::picker_video_position}),
       duration ? View(Text(*duration, TextRole::Label)) : View{},
     }.With(Spacing(8), Padding(EdgeInsets::Symmetric(12, 4)), CrossAlign(CrossAxisAlignment::Center),

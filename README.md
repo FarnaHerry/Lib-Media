@@ -69,7 +69,7 @@ View PlayerPane() {
         VideoSurface(player).With(Frame{.height = 240.0F}),
         Button("Open and play").OnClick([player, error] {
             error = std::string{};
-            if (!player.Load(MediaSource(File("/path/to/movie.mp4"))) || !player.Play())
+            if (!player.Prepare(MediaSource(File("/path/to/movie.mp4"))) || !player.Play())
                 error = "Could not start playback.";
         }),
         Button("Pause").OnClick([player] { player.Pause(); }),
@@ -85,6 +85,7 @@ const Application application{
 };
 ```
 
+`MediaPlayer::Create()` creates standalone sessions outside composition for player pools or cross-route handoff, while
 `UseMediaPlayer()` and `UseMediaLibrary()` return handles owned by the composition and its UI thread. Run asynchronous
 photo-library operations through a `TaskScope` in the owning UI context. Codec sessions, container I/O, and
 `DecodedPlayback` can run without the application hook or a window.
@@ -93,7 +94,8 @@ photo-library operations through a `TaskScope` in the owning UI context. Codec s
 
 | Use case | Public API |
 | --- | --- |
-| Play local files, retained file references, and HTTP(S) sources | `MediaPlayer`, `MediaSource`, `VideoSurface()`. [Player API](include/huxerui/media_player.h) |
+| Play local files, retained file references, and HTTP(S)/HLS sources | `MediaPlayer`, `MediaSource`, `VideoSurface()`. [Player API](include/huxerui/media_player.h) |
+| Cache and prefetch HTTP(S) progressive or HLS media on disk | `MediaCache`, `MediaPrefetchTask`. [Player & Cache API](include/huxerui/media_player.h) |
 | Select, browse, preview, or save photos and videos on Android and iOS | `MediaLibrary`, `SystemMediaPickerOptions`, `MediaLibraryPicker()`. [Photo-library guide](docs/media-library.md) |
 | Read, seek, or write media tracks and packets | `MediaDemuxer`, `MediaMuxer`, `MediaTrack`, `ContainerPacket`. [Container guide](docs/media-container.md) |
 | Encode or decode audio and video | `AudioDecoder`, `AudioEncoder`, `VideoDecoder`, `VideoEncoder`. [Codec guide](docs/media-codec.md) |

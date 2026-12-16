@@ -52,5 +52,6 @@ Use application inputs and independent readback to scope each format, direction,
 - Extend MP4/MOV/fMP4 for needed sample entries, index layouts, edits, and metadata. Extend Matroska/WebM
   for needed codecs and subtitle, chapter, and tag preservation.
 
-Lib-AVKit owns backend selection, precise extraction, thumbnails, audio processing, compositing, timeline
-and export orchestration, and adaptive streaming. The editing application owns project state and interactions.
+Lib-AVKit owns backend selection, precise extraction, thumbnails, audio processing, compositing, timeline,
+and export orchestration. Feed-level scheduling, player pooling, and vertical swipe UX belong in dedicated
+feed-player libraries (such as Lib-VideoFeed) built on Lib-Media's playback and disk-cache primitives.

@@ -16,23 +16,27 @@ class Video extends EventTarget {
     this.style = {};
     this.currentTime = 0;
     this.duration = NaN;
-    this.videoWidth = 0;
-    this.videoHeight = 0;
+    this.videoWidth = 1280;
+    this.videoHeight = 720;
     this.readyState = 0;
     this.buffered = {length: 0};
     this.seekable = {length: 0};
+    this.playbackRate = 1;
+    this.paused = true;
+    this.ended = false;
     this.plays = 0;
     this.pauses = 0;
     this.playError = null;
   }
   load() {}
-  pause() { ++this.pauses; }
-  play() { ++this.plays; return this.playError ? Promise.reject(this.playError) : Promise.resolve(); }
+  pause() { this.paused = true; ++this.pauses; }
+  play() { this.paused = false; ++this.plays; return this.playError ? Promise.reject(this.playError) : Promise.resolve(); }
   remove() { this.parentElement = null; }
   removeAttribute(name) { delete this[name]; }
   fire(name) { this.dispatchEvent(new Event(name)); }
 }
-global.document = {createElement: name => { assert.equal(name, "video"); return new Video(); }};
+let createdVideos = 0;
+global.document = {createElement: name => { assert.equal(name, "video"); ++createdVideos; return new Video(); }};
 const revoke = URL.revokeObjectURL;
 URL.revokeObjectURL = url => { revoked.push(url); revoke(url); };
 vm.runInThisContext(fs.readFileSync(path.join(__dirname, "../platform/web/media.js"), "utf8"));
@@ -51,63 +55,88 @@ function invoke(method, fields = {}) {
   });
   assert.equal(completed, true);
 }
-function load(generation, kind = "http", value = P.string("https://example.test/media.mp4"), headers = {}) {
-  invoke("load", {generation: P.int64(generation), kind: P.string(kind), value, headers: P.object(headers)});
+function prepare(generation, kind = "http", value = P.string("https://example.test/media.mp4"), headers = {}, startPosition = 0) {
+  invoke("prepare", {
+    generation: P.int64(generation),
+    kind: P.string(kind),
+    value,
+    headers: P.object(headers),
+    cacheKey: P.string(""),
+    mimeType: P.string(""),
+    startPosition: P.doubleValue(startPosition),
+    useCache: P.booleanValue(true),
+  });
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const field = (name, payload = events.at(-1)) => payload.requireField(name);
 
 (async () => {
-  invoke("initialize");
+  invoke("initialize", {
+    identity: P.int64(1n),
+    bufferProfile: P.string("fastStart"),
+    audioPolicy: P.string("exclusiveWhenAudible"),
+    cacheDir: P.nullValue(),
+    cacheMaxBytes: P.nullValue(),
+  });
   invoke("volume", {volume: P.doubleValue(0.4), muted: P.booleanValue(true)});
-  load(1n);
+  invoke("rate", {rate: P.doubleValue(1.5)});
+  prepare(1n);
   const video = player.video;
+  assert.equal(createdVideos, 1);
   assert.equal(video.volume, 0.4);
   assert.equal(video.muted, true);
+  assert.equal(video.playbackRate, 1.5);
+
   video.duration = 10;
   video.readyState = 1;
   video.fire("loadedmetadata");
   assert.equal(field("kind").requireString(), "ready");
   assert.equal(field("duration").requireDouble(), 10);
   assert.equal(field("seekable").isNull(), true);
+
+  video.fire("loadeddata");
+  assert.equal(field("kind").requireString(), "firstFrame");
+
   video.readyState = 4;
   video.seekable.length = 1;
   video.currentTime = 2;
   invoke("poll");
   assert.equal(field("position").requireDouble(), 2);
   assert.equal(field("seekable").requireBoolean(), true);
-  assert.equal(field("audio").isNull(), true);
+
   player.playNow();
   assert.equal(video.plays, 1, "Play must reach the element before returning to preserve user activation");
-  invoke("seek", {seekId: P.int64(3n), position: P.doubleValue(5)});
+  invoke("seek", {seekId: P.int64(3n), position: P.doubleValue(5), mode: P.string("fast")});
   video.fire("seeked");
   assert.equal(field("kind").requireString(), "seeked");
   assert.equal(field("seekId").requireInt64(), 3n);
-  const host = {appendChild(child) { child.parentElement = this; }};
-  player.attach(host, {fit: "cover", horizontal: "end", vertical: "start"});
-  assert.equal(video.style.objectPosition, "100% 0%");
-  assert.equal(video.parentElement, host);
-  const pauses = video.pauses;
-  player.detach();
-  assert.equal(video.pauses, pauses, "Video detachment must not issue Pause");
+
   video.playError = {name: "NotAllowedError"};
   player.playNow();
   await tick();
   assert.equal(field("code").requireString(), "playbackNotAllowed");
   assert.equal(field("fatal").requireBoolean(), false);
-  load(2n);
-  const eventCount = events.length;
-  video.fire("ended");
-  video.fire("error");
-  assert.equal(events.length, eventCount, "Old elements must not publish events");
-  load(3n, "http", P.string("https://example.test/media.mp4"), {Authorization: P.string("test")});
+  video.playError = null;
+
+  // Prepare reuses the same <video> element and honors startPosition.
+  prepare(2n, "http", P.string("https://example.test/ep2.mp4"), {}, 4.5);
+  assert.equal(createdVideos, 1, "Prepare must reuse the underlying <video> element");
+  assert.equal(player.video, video);
+  video.duration = 20;
+  video.fire("loadedmetadata");
+  assert.equal(video.currentTime, 4.5);
+  video.fire("seeked");
+  assert.equal(events.some(e => e.requireField("generation").requireInt64() === 2n && e.requireField("kind").requireString() === "ready"), true);
+
+  prepare(3n, "http", P.string("https://example.test/media.mp4"), {Authorization: P.string("test")});
   assert.equal(field("code").requireString(), "unsupported");
-  assert.equal(player.video, null);
-  load(4n, "file", P.string("file:///media.mp4"));
+
+  prepare(4n, "file", P.string("file:///media.mp4"));
   assert.equal(field("code").requireString(), "unsupported");
+
   const bridge = Module.huxerUIWebPlatformBridge;
   const reference = bridge.createFileReference(1, 1, {file: new Blob(["test"])}, true);
-  load(5n, "reference", P.fileReference(reference));
+  prepare(5n, "reference", P.fileReference(reference));
   await tick();
   const objectUrl = player.objectUrl;
   assert.ok(objectUrl.startsWith("blob:"));
@@ -115,21 +144,22 @@ const field = (name, payload = events.at(-1)) => payload.requireField(name);
   invoke("clear");
   assert.ok(released.includes(1));
   assert.ok(revoked.includes(objectUrl));
+
   let resolveFile;
   const pending = bridge.createFileReference(2, 2, {handle: {getFile: () => new Promise(resolve => { resolveFile = resolve; })}}, true);
-  load(6n, "reference", P.fileReference(pending));
-  load(7n);
-  const currentVideo = player.video;
+  prepare(6n, "reference", P.fileReference(pending));
+  prepare(7n);
   resolveFile(new Blob(["old"]));
   await tick();
-  assert.equal(player.video, currentVideo, "Late FileReference resolution replaced the active source");
+  assert.equal(player.generation, 7n, "Late FileReference resolution replaced the active source");
   assert.ok(released.includes(2));
+
   player.dispose();
   player.dispose();
   assert.equal(player.video, null);
   const finalCount = events.length;
-  currentVideo.fire("ended");
+  video.fire("ended");
   assert.equal(events.length, finalCount);
   assert.deepEqual(released, [1, 2]);
-  console.log("Web adapter contract tests passed (real SDK payloads, simulated media element)");
+  console.log("Web v2 adapter contract tests passed (real SDK payloads, simulated media element)");
 })().catch(error => { console.error(error); process.exitCode = 1; });

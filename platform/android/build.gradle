@@ -9,7 +9,10 @@ dependencies {
         compileOnly files(rootProject.gradle.ext.huxeruiAndroidArchive)
     }
     implementation "androidx.media3:media3-exoplayer:1.9.3"
+    implementation "androidx.media3:media3-exoplayer-hls:1.9.3"
+    implementation "androidx.media3:media3-exoplayer-dash:1.9.3"
     implementation "androidx.media3:media3-datasource:1.9.3"
+    implementation "androidx.media3:media3-database:1.9.3"
 }
 
 android {

@@ -165,7 +165,7 @@ endif ()
 
 if (WIN32)
     target_compile_definitions(huxerui_media PRIVATE NOMINMAX UNICODE _UNICODE)
-    target_link_libraries(huxerui_media PRIVATE mfplat mfuuid mf d3d11 dxgi oleaut32 ole32 wmcodecdspuuid)
+    target_link_libraries(huxerui_media PRIVATE mfplat mfuuid mf d3d11 dxgi oleaut32 ole32 wmcodecdspuuid winhttp ws2_32)
 endif ()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")

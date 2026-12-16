@@ -1,3 +1,4 @@
+#include <huxerui/windows/external_texture.h>
 #include <huxerui/windows/platform_registry.h>
 #include <huxerui/window.h>
 
@@ -10,38 +11,42 @@
 #include <wrl.h>
 #include <wrl/implements.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <mutex>
-#include <iomanip>
 #include <sstream>
 
-#include "player/state.h"
-#include "player/video_geometry.h"
+#include "cache/backend.h"
 #include "media_player_windows.h"
+#include "player/state.h"
 
 namespace huxerui::media::detail {
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
 constexpr UINT media_message = WM_APP + 147;
+constexpr UINT_PTR frame_timer_id = 1;
 constexpr wchar_t dispatch_class[] = L"HuxerUI.MediaPlayer.Dispatch";
-constexpr wchar_t video_class[] = L"HuxerUI.MediaPlayer.Video";
 
 std::wstring Wide(const std::string& text) {
   const int length =
       MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
-  if (!length && !text.empty())
+  if (!length && !text.empty()) {
     throw std::invalid_argument("HuxerUI media source contains invalid UTF-8");
+  }
   std::wstring result(length, L'\0');
   MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), result.data(), length);
   return result;
 }
 
 void Require(HRESULT result) {
-  if (FAILED(result))
+  if (FAILED(result)) {
     throw result;
+  }
 }
 
 struct CallbackTarget {
@@ -54,57 +59,91 @@ class EngineNotify final
 public:
   std::shared_ptr<CallbackTarget> target;
   std::uint64_t cookie = 0;
+
   HRESULT STDMETHODCALLTYPE EventNotify(DWORD event, DWORD_PTR parameter, DWORD) override {
     if (event == MF_MEDIA_ENGINE_EVENT_NOTIFYSTABLESTATE) {
       SetEvent(reinterpret_cast<HANDLE>(parameter));
       return S_OK;
     }
-    if (auto window = target->window.load())
+    if (auto window = target->window.load()) {
       PostMessageW(window, media_message, static_cast<WPARAM>(cookie), static_cast<LPARAM>(event));
+    }
     return S_OK;
   }
 };
 
-class WindowsPlayer;
-
 class WindowsPlayer final : public PlayerBackend, public std::enable_shared_from_this<WindowsPlayer> {
 public:
-  WindowsPlayer();
+  explicit WindowsPlayer(MediaPlayerOptions options);
+
   ~WindowsPlayer() override;
-  void Load(const MediaSource& source, std::uint64_t generation) override;
+
+  void Prepare(const MediaSource& source, const MediaPrepareOptions& options, std::uint64_t generation) override;
+
   void Clear() noexcept override;
+
   void Play() override;
+
   void Pause() override;
-  void Seek(MediaTime position, std::uint64_t seek_id) override;
+
+  void Seek(MediaTime position, MediaSeekMode mode, std::uint64_t seek_id) override;
+
   void SetVolume(double volume, bool muted) override;
+
+  void SetPlaybackRate(double rate) override;
+
+  void SetAudioPolicy(MediaAudioPolicy policy) override;
+
   void Poll() override;
+
+  std::shared_ptr<ExternalTexture> Texture() override;
+
   void OnEvent(DWORD event);
-  void Render(VideoWindow& view);
-  void Error(HRESULT result, MediaErrorCode code, bool fatal, const char* operation = "media operation");
-  void Send(PlayerEventKind kind, std::uint64_t seek_id = 0);
-  PlayerSnapshot Snapshot();
+
+  void PumpFrame(bool force);
 
   HWND dispatch_window = nullptr;
   std::uint64_t cookie = 0;
-  std::weak_ptr<VideoWindow> video;
 
 private:
-  void CreateEngine();
+  void EnsureEngine();
+
+  void UpdateFrameTimer();
+
+  void Error(HRESULT result, MediaErrorCode code, bool fatal, const char* operation = "media operation");
+
+  void Send(PlayerEventKind kind, std::uint64_t seek_id = 0);
+
+  PlayerSnapshot Snapshot();
+
+  MediaPlayerOptions options_;
   std::shared_ptr<CallbackTarget> callback_target_ = std::make_shared<CallbackTarget>();
   std::optional<MediaSource> source_;
   std::uint64_t generation_ = 0;
   std::uint64_t seek_id_ = 0;
+  MediaTime pending_start_position_{};
   bool started_ = false;
   bool com_initialized_ = false;
   bool ready_ = false;
+  bool first_frame_ = false;
+  bool play_intent_ = false;
+  bool seeking_ = false;
+  bool initial_seek_pending_ = false;
   bool buffering_ = false;
   bool output_failed_ = false;
-  double volume_ = 1;
+  bool frame_timer_running_ = false;
+  double volume_ = 1.0;
+  double rate_ = 1.0;
   bool muted_ = false;
+  MediaAudioPolicy audio_policy_ = MediaAudioPolicy::ExclusiveWhenAudible;
   ComPtr<IMFMediaEngine> engine_;
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3D11DeviceContext> context_;
   ComPtr<IMFDXGIDeviceManager> manager_;
+  ComPtr<ID3D11Texture2D> staging_surface_;
+  UINT surface_width_ = 0;
+  UINT surface_height_ = 0;
+  std::shared_ptr<windows::D3D11Texture> texture_;
 };
 
 LRESULT CALLBACK DispatchProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -117,30 +156,10 @@ LRESULT CALLBACK DispatchProcedure(HWND window, UINT message, WPARAM wparam, LPA
     player->OnEvent(static_cast<DWORD>(lparam));
     return 0;
   }
-  return DefWindowProcW(window, message, wparam, lparam);
-}
-
-LRESULT CALLBACK VideoProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-  auto* video = reinterpret_cast<VideoWindow*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-  if (message == WM_NCCREATE) {
-    video = static_cast<VideoWindow*>(reinterpret_cast<CREATESTRUCTW*>(lparam)->lpCreateParams);
-    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(video));
-  }
-  if (video && (message == WM_TIMER || message == WM_SIZE || message == WM_PAINT)) {
-    if (message != WM_TIMER)
-      video->dirty = true;
-    if (message == WM_PAINT) {
-      PAINTSTRUCT paint;
-      HDC dc = BeginPaint(window, &paint);
-      FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-      EndPaint(window, &paint);
-    }
-    if (auto player = video->player.lock())
-      std::static_pointer_cast<WindowsPlayer>(player)->Render(*video);
+  if (message == WM_TIMER && wparam == frame_timer_id && player) {
+    player->PumpFrame(false);
     return 0;
   }
-  if (message == WM_ERASEBKGND)
-    return 1;
   return DefWindowProcW(window, message, wparam, lparam);
 }
 
@@ -151,36 +170,44 @@ void RegisterWindows() {
     dispatch.hInstance = GetModuleHandleW(nullptr);
     dispatch.lpfnWndProc = DispatchProcedure;
     dispatch.lpszClassName = dispatch_class;
-    if (!RegisterClassW(&dispatch) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+    if (!RegisterClassW(&dispatch) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
       throw std::runtime_error("HuxerUI media dispatch registration failed");
-    dispatch.lpfnWndProc = VideoProcedure;
-    dispatch.lpszClassName = video_class;
-    dispatch.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-    if (!RegisterClassW(&dispatch) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
-      throw std::runtime_error("HuxerUI video registration failed");
+    }
   });
 }
 
-WindowsPlayer::WindowsPlayer() {
+WindowsPlayer::WindowsPlayer(MediaPlayerOptions options)
+    : options_(std::move(options)), audio_policy_(options_.audio_policy) {
   RegisterWindows();
   dispatch_window =
       CreateWindowExW(0, dispatch_class, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), this);
-  if (!dispatch_window)
+  if (!dispatch_window) {
     throw std::runtime_error("HuxerUI media dispatch window creation failed");
+  }
   callback_target_->window = dispatch_window;
 }
 
 WindowsPlayer::~WindowsPlayer() {
   callback_target_->window = nullptr;
   Clear();
+  if (engine_) {
+    engine_->Shutdown();
+    engine_.Reset();
+  }
+  staging_surface_.Reset();
   DestroyWindow(dispatch_window);
-  if (started_)
+  if (started_) {
     MFShutdown();
-  if (com_initialized_)
+  }
+  if (com_initialized_) {
     CoUninitialize();
+  }
 }
 
-void WindowsPlayer::CreateEngine() {
+void WindowsPlayer::EnsureEngine() {
+  if (engine_) {
+    return;
+  }
   if (!started_) {
     if (!com_initialized_) {
       HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -203,6 +230,8 @@ void WindowsPlayer::CreateEngine() {
     Require(MFCreateDXGIDeviceManager(&token, &manager_));
     Require(manager_->ResetDevice(device_.Get(), token));
   }
+  static std::atomic<std::uint64_t> next_cookie{1};
+  cookie = next_cookie++;
   ComPtr<IMFAttributes> attributes;
   Require(MFCreateAttributes(&attributes, 3));
   auto notify = Microsoft::WRL::Make<EngineNotify>();
@@ -216,36 +245,50 @@ void WindowsPlayer::CreateEngine() {
   Require(factory->CreateInstance(0, attributes.Get(), &engine_));
   Require(engine_->SetVolume(volume_));
   Require(engine_->SetMuted(muted_));
+  Require(engine_->SetDefaultPlaybackRate(rate_));
 }
 
-void WindowsPlayer::Load(const MediaSource& source, std::uint64_t generation) {
-  Clear();
+void WindowsPlayer::Prepare(const MediaSource& source, const MediaPrepareOptions& options, std::uint64_t generation) {
   generation_ = generation;
   source_ = source;
-  static std::atomic<std::uint64_t> next_cookie{1};
-  cookie = next_cookie++;
+  pending_start_position_ = options.start_position;
+  ready_ = false;
+  first_frame_ = false;
+  play_intent_ = false;
+  seeking_ = false;
+  initial_seek_pending_ = false;
+  buffering_ = false;
+  seek_id_ = 0;
+  output_failed_ = false;
+  UpdateFrameTimer();
+
   try {
     std::string location;
-    const auto& input = PlayerAccess::Source(source);
-    if (auto http = std::get_if<MediaHttpSource>(&input)) {
-      if (!http->headers.empty()) {
+    const auto& input = InternalAccess::Source(source);
+    if (const auto* http = std::get_if<MediaHttpSource>(&input)) {
+      if (options.use_cache && options_.cache && options_.cache->IsValid()) {
+        location = InternalAccess::Cache(*options_.cache)->ResolvePlaybackUrl(*http);
+      } else if (!http->headers.empty()) {
         Error(E_NOTIMPL, MediaErrorCode::Unsupported, true);
         return;
+      } else {
+        location = http->url;
       }
-      location = http->url;
     } else {
       std::optional<File> file;
-      if (auto local = std::get_if<File>(&input))
+      if (const auto* local = std::get_if<File>(&input)) {
         file = *local;
-      else
+      } else {
         file = std::get<FileReference>(input).AsFile();
+      }
       if (!file) {
         Error(E_NOTIMPL, MediaErrorCode::Unsupported, true);
         return;
       }
       location = file->ToUri().ToString();
     }
-    CreateEngine();
+    EnsureEngine();
+    engine_->Pause();
     const auto wide = Wide(location);
     BSTR url = SysAllocStringLen(wide.data(), static_cast<UINT>(wide.size()));
     if (!url) {
@@ -264,32 +307,54 @@ void WindowsPlayer::Load(const MediaSource& source, std::uint64_t generation) {
 }
 
 void WindowsPlayer::Clear() noexcept {
-  cookie = 0;
   ready_ = false;
+  first_frame_ = false;
+  play_intent_ = false;
+  seeking_ = false;
+  initial_seek_pending_ = false;
   buffering_ = false;
   seek_id_ = 0;
   output_failed_ = false;
+  pending_start_position_ = MediaTime{};
+  UpdateFrameTimer();
   if (engine_) {
-    engine_->Shutdown();
-    engine_.Reset();
+    engine_->Pause();
+    engine_->SetSource(nullptr);
   }
   source_.reset();
-  if (auto view = video.lock()) {
-    view->swapchain.Reset();
-    view->width = view->height = 0;
-    InvalidateRect(view->window, nullptr, TRUE);
+  if (texture_) {
+    texture_->Finish();
+    texture_.reset();
+  }
+}
+
+void WindowsPlayer::UpdateFrameTimer() {
+  const bool need = engine_ && ready_ && engine_->HasVideo() && (play_intent_ || seeking_ || !first_frame_);
+  if (need == frame_timer_running_) {
+    return;
+  }
+  if (need) {
+    SetTimer(dispatch_window, frame_timer_id, 16, nullptr);
+    frame_timer_running_ = true;
+  } else {
+    KillTimer(dispatch_window, frame_timer_id);
+    frame_timer_running_ = false;
   }
 }
 
 void WindowsPlayer::Error(HRESULT result, MediaErrorCode code, bool fatal, const char* operation) {
-  if (!emit)
+  if (!emit) {
     return;
-  if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || result == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
+  }
+  if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || result == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
     code = MediaErrorCode::NotFound;
-  if (result == E_ACCESSDENIED)
+  }
+  if (result == E_ACCESSDENIED) {
     code = MediaErrorCode::PermissionDenied;
-  if (result == MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+  }
+  if (result == MF_E_UNSUPPORTED_BYTESTREAM_TYPE) {
     code = MediaErrorCode::Unsupported;
+  }
   std::ostringstream platform_code;
   platform_code << "0x" << std::uppercase << std::hex << std::setw(8) << std::setfill('0')
                 << static_cast<std::uint32_t>(result);
@@ -301,14 +366,18 @@ void WindowsPlayer::Error(HRESULT result, MediaErrorCode code, bool fatal, const
 
 PlayerSnapshot WindowsPlayer::Snapshot() {
   PlayerSnapshot result;
-  if (!engine_)
+  if (!engine_) {
     return result;
+  }
   const double position = engine_->GetCurrentTime();
   const double duration = engine_->GetDuration();
-  if (std::isfinite(position) && position >= 0)
+  if (std::isfinite(position) && position >= 0) {
     result.progress.position = MediaTime(position);
-  if (std::isfinite(duration) && duration >= 0)
+  }
+  result.progress.sampled_at = std::chrono::steady_clock::now();
+  if (std::isfinite(duration) && duration >= 0) {
     result.progress.duration = MediaTime(duration);
+  }
   ComPtr<IMFMediaTimeRange> buffered;
   if (SUCCEEDED(engine_->GetBuffered(&buffered)) && buffered) {
     result.progress.buffered_ranges.emplace();
@@ -328,31 +397,55 @@ PlayerSnapshot WindowsPlayer::Snapshot() {
     result.has_audio = engine_->HasAudio() != FALSE;
     result.has_video = engine_->HasVideo() != FALSE;
     DWORD width = 0, height = 0;
-    if (SUCCEEDED(engine_->GetNativeVideoSize(&width, &height)) && width && height)
+    if (SUCCEEDED(engine_->GetNativeVideoSize(&width, &height)) && width && height) {
       result.video_size = Size{static_cast<float>(width), static_cast<float>(height)};
+    }
   }
   result.buffering = buffering_;
   return result;
 }
 
 void WindowsPlayer::Send(PlayerEventKind kind, std::uint64_t seek_id) {
-  if (emit)
+  if (emit) {
     emit({.generation = generation_, .kind = kind, .snapshot = Snapshot(), .seek_id = seek_id});
+  }
 }
 
 void WindowsPlayer::OnEvent(DWORD event) {
-  if (!engine_)
+  if (!engine_ || !source_) {
     return;
+  }
   switch (event) {
   case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
+    if (pending_start_position_.count() > 0.0 && !initial_seek_pending_) {
+      initial_seek_pending_ = true;
+      double target = pending_start_position_.count();
+      const double dur = engine_->GetDuration();
+      if (std::isfinite(dur) && dur >= 0.0) {
+        target = std::min(target, dur);
+      }
+      if (SUCCEEDED(engine_->SetCurrentTime(target))) {
+        return;
+      }
+      initial_seek_pending_ = false;
+      pending_start_position_ = MediaTime{};
+    }
     ready_ = true;
     Send(PlayerEventKind::Ready);
+    UpdateFrameTimer();
+    PumpFrame(true);
+    break;
+  case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
+  case MF_MEDIA_ENGINE_EVENT_LOADEDDATA:
+    PumpFrame(true);
     break;
   case MF_MEDIA_ENGINE_EVENT_PLAYING:
     buffering_ = false;
+    UpdateFrameTimer();
     Send(PlayerEventKind::Playing);
     break;
   case MF_MEDIA_ENGINE_EVENT_PAUSE:
+    UpdateFrameTimer();
     Send(PlayerEventKind::Paused);
     break;
   case MF_MEDIA_ENGINE_EVENT_WAITING:
@@ -361,15 +454,31 @@ void WindowsPlayer::OnEvent(DWORD event) {
     break;
   case MF_MEDIA_ENGINE_EVENT_CANPLAY:
     buffering_ = false;
+    PumpFrame(false);
     Send(PlayerEventKind::Update);
     break;
   case MF_MEDIA_ENGINE_EVENT_SEEKED: {
+    if (initial_seek_pending_) {
+      initial_seek_pending_ = false;
+      pending_start_position_ = MediaTime{};
+      ready_ = true;
+      Send(PlayerEventKind::Ready);
+      UpdateFrameTimer();
+      PumpFrame(true);
+      break;
+    }
+    seeking_ = false;
+    PumpFrame(true);
+    UpdateFrameTimer();
     const auto seek_id = std::exchange(seek_id_, 0);
-    if (seek_id)
+    if (seek_id) {
       Send(PlayerEventKind::Seeked, seek_id);
+    }
     break;
   }
   case MF_MEDIA_ENGINE_EVENT_ENDED:
+    play_intent_ = false;
+    UpdateFrameTimer();
     Send(PlayerEventKind::Ended);
     break;
   case MF_MEDIA_ENGINE_EVENT_ERROR: {
@@ -392,164 +501,165 @@ void WindowsPlayer::OnEvent(DWORD event) {
     Error(error ? error->GetExtendedErrorCode() : E_FAIL, code, true);
     break;
   }
+  default:
+    break;
   }
 }
 
 void WindowsPlayer::Play() {
-  if (engine_) {
+  play_intent_ = true;
+  if (engine_ && ready_ && !initial_seek_pending_) {
+    engine_->SetDefaultPlaybackRate(rate_);
     const auto result = engine_->Play();
-    if (FAILED(result))
+    if (SUCCEEDED(result)) {
+      engine_->SetPlaybackRate(rate_);
+      UpdateFrameTimer();
+    } else {
       Error(result, MediaErrorCode::PlaybackNotAllowed, false);
+    }
   }
 }
+
 void WindowsPlayer::Pause() {
+  play_intent_ = false;
   if (engine_) {
     const auto result = engine_->Pause();
-    if (FAILED(result))
+    UpdateFrameTimer();
+    if (FAILED(result)) {
       Error(result, MediaErrorCode::Output, false);
+    }
   }
 }
-void WindowsPlayer::Seek(MediaTime position, std::uint64_t seek_id) {
+
+void WindowsPlayer::Seek(MediaTime position, MediaSeekMode, std::uint64_t seek_id) {
   seek_id_ = seek_id;
+  seeking_ = true;
+  UpdateFrameTimer();
   if (engine_) {
     const auto result = engine_->SetCurrentTime(position.count());
-    if (FAILED(result))
+    if (FAILED(result)) {
+      seeking_ = false;
       Error(result, MediaErrorCode::SeekFailed, false);
+    }
   }
 }
+
 void WindowsPlayer::SetVolume(double volume, bool muted) {
   volume_ = volume;
   muted_ = muted;
   if (engine_) {
     auto result = engine_->SetVolume(volume);
-    if (SUCCEEDED(result))
+    if (SUCCEEDED(result)) {
       result = engine_->SetMuted(muted);
-    if (FAILED(result))
+    }
+    if (FAILED(result)) {
       Error(result, MediaErrorCode::Output, false);
+    }
   }
 }
-void WindowsPlayer::Poll() {
-  if (ready_)
-    Send(PlayerEventKind::Update);
+
+void WindowsPlayer::SetPlaybackRate(double rate) {
+  rate_ = rate;
+  if (!engine_) {
+    return;
+  }
+  engine_->SetDefaultPlaybackRate(rate_);
+  if (play_intent_ && ready_) {
+    engine_->SetPlaybackRate(rate_);
+  }
 }
 
-void WindowsPlayer::Render(VideoWindow& view) {
-  if (!engine_ || !ready_ || !engine_->HasVideo() || output_failed_ || !IsWindowVisible(view.window))
+void WindowsPlayer::SetAudioPolicy(MediaAudioPolicy policy) {
+  audio_policy_ = policy;
+}
+
+void WindowsPlayer::Poll() {
+  if (ready_) {
+    Send(PlayerEventKind::Update);
+  }
+}
+
+std::shared_ptr<ExternalTexture> WindowsPlayer::Texture() {
+  return texture_;
+}
+
+void WindowsPlayer::PumpFrame(bool force) {
+  if (!engine_ || !ready_ || !engine_->HasVideo() || output_failed_) {
     return;
-  if (engine_->GetReadyState() < MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA)
+  }
+  if (engine_->GetReadyState() < MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA) {
     return;
+  }
+  LONGLONG presentation = 0;
+  const HRESULT tick = engine_->OnVideoStreamTick(&presentation);
+  if (tick != S_OK && !force && first_frame_) {
+    return;
+  }
   const char* operation = "video output setup";
   try {
-    RECT bounds{};
-    GetClientRect(view.window, &bounds);
-    const UINT width = static_cast<UINT>(bounds.right);
-    const UINT height = static_cast<UINT>(bounds.bottom);
-    if (!width || !height)
+    DWORD width = 0, height = 0;
+    Require(engine_->GetNativeVideoSize(&width, &height));
+    if (!width || !height) {
       return;
-    if (!view.swapchain) {
-      ComPtr<IDXGIDevice> dxgi;
-      Require(device_.As(&dxgi));
-      ComPtr<IDXGIAdapter> adapter;
-      Require(dxgi->GetAdapter(&adapter));
-      ComPtr<IDXGIFactory2> factory;
-      Require(adapter->GetParent(IID_PPV_ARGS(&factory)));
-      DXGI_SWAP_CHAIN_DESC1 description{};
-      description.Width = width;
-      description.Height = height;
-      description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-      description.SampleDesc.Count = 1;
-      description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-      description.BufferCount = 2;
-      description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-      Require(
-          factory->CreateSwapChainForHwnd(device_.Get(), view.window, &description, nullptr, nullptr, &view.swapchain));
-      view.width = width;
-      view.height = height;
-    } else if (view.width != width || view.height != height) {
-      Require(view.swapchain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0));
-      view.width = width;
-      view.height = height;
     }
-    LONGLONG presentation = 0;
-    const auto tick = engine_->OnVideoStreamTick(&presentation);
-    if (tick != S_OK && !view.dirty)
-      return;
-    ComPtr<ID3D11Texture2D> buffer;
-    Require(view.swapchain->GetBuffer(0, IID_PPV_ARGS(&buffer)));
-    DWORD source_width = 0, source_height = 0;
-    Require(engine_->GetNativeVideoSize(&source_width, &source_height));
-    const auto rectangles = FitWindowsVideo({static_cast<float>(source_width), static_cast<float>(source_height)},
-                                            {static_cast<float>(width), static_cast<float>(height)}, view.properties);
-    if (!rectangles)
-      return;
-    MFARGB black{0, 0, 0, 255};
+    if (!staging_surface_ || surface_width_ != width || surface_height_ != height) {
+      D3D11_TEXTURE2D_DESC desc{};
+      desc.Width = width;
+      desc.Height = height;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+      staging_surface_.Reset();
+      Require(device_->CreateTexture2D(&desc, nullptr, &staging_surface_));
+      surface_width_ = width;
+      surface_height_ = height;
+    }
+    const MFVideoNormalizedRect full_src{0.0F, 0.0F, 1.0F, 1.0F};
+    const RECT full_dst{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+    const MFARGB black{0, 0, 0, 255};
     operation = "TransferVideoFrame";
-    Require(engine_->TransferVideoFrame(buffer.Get(), &rectangles->source, &rectangles->destination, &black));
-    operation = "Present";
-    Require(view.swapchain->Present(0, 0));
-    view.dirty = false;
+    Require(engine_->TransferVideoFrame(staging_surface_.Get(), &full_src, &full_dst, &black));
+
+    const Size size{static_cast<float>(width), static_cast<float>(height)};
+    const bool recreated = !texture_ || texture_->IntrinsicSize() != size;
+    if (recreated) {
+      if (texture_) {
+        texture_->Finish();
+      }
+      texture_ = std::make_shared<windows::D3D11Texture>(size);
+    }
+    operation = "D3D11Texture::Publish";
+    texture_->Publish({staging_surface_.Get(), windows::D3D11Texture::Alpha::Opaque});
+    if (!first_frame_) {
+      first_frame_ = true;
+      Send(PlayerEventKind::FirstFrame);
+      UpdateFrameTimer();
+    } else if (recreated) {
+      Send(PlayerEventKind::Update);
+    }
   } catch (HRESULT result) {
     output_failed_ = true;
     Error(result, MediaErrorCode::Output, true, operation);
+  } catch (const std::exception&) {
+    output_failed_ = true;
+    Error(E_FAIL, MediaErrorCode::Output, true, operation);
   }
 }
 
 } // namespace
 
-std::shared_ptr<PlayerBackend> CreateWindowsPlayer() {
-  return std::make_shared<WindowsPlayer>();
-}
-
-windows::PlatformViewFactory<VideoSurfaceProperties, VideoWindow, MediaPlayer> CreateWindowsVideoFactory() {
-  return {
-      .create =
-          [](HWND parent, const VideoSurfaceProperties& properties, PlatformEventEmitter) {
-            RegisterWindows();
-            auto view = std::make_shared<VideoWindow>();
-            view->properties = properties;
-            view->window = CreateWindowExW(0, video_class, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 1, 1,
-                                           parent, nullptr, GetModuleHandleW(nullptr), view.get());
-            if (!view->window)
-              throw std::runtime_error("HuxerUI video window creation failed");
-            SetTimer(view->window, 1, 16, nullptr);
-            return view;
-          },
-      .view = [](const std::shared_ptr<VideoWindow>& view) { return view->window; },
-      .update =
-          [](VideoWindow& view, const VideoSurfaceProperties& properties) {
-            view.properties = properties;
-            view.dirty = true;
-          },
-      .dispose =
-          [](VideoWindow& view) {
-            KillTimer(view.window, 1);
-            view.swapchain.Reset();
-            DestroyWindow(view.window);
-            view.window = nullptr;
-          },
-      .connect =
-          [](VideoWindow& view, const MediaPlayer& player) {
-            PlayerAccess::Bind(player, [&view](const std::shared_ptr<PlayerBackend>& backend) {
-              if (auto old = view.player.lock())
-                std::static_pointer_cast<WindowsPlayer>(old)->video.reset();
-              view.player.reset();
-              view.swapchain.Reset();
-              if (backend) {
-                auto current = std::static_pointer_cast<WindowsPlayer>(backend);
-                view.player = current;
-                current->video = view.shared_from_this();
-              }
-              InvalidateRect(view.window, nullptr, TRUE);
-            });
-          },
-      .disconnect = [](VideoWindow&, const MediaPlayer& player) { PlayerAccess::Unbind(player); },
-  };
+std::shared_ptr<PlayerBackend> CreateWindowsPlayer(MediaPlayerOptions options) {
+  return std::make_shared<WindowsPlayer>(std::move(options));
 }
 
 void InstallPlatform(ApplicationContext& context) {
-  context.RegisterPlatformModule<std::shared_ptr<PlayerBackend>>(
-      player_type, [](UiWindow&) -> std::shared_ptr<PlayerBackend> { return CreateWindowsPlayer(); });
-  context.RegisterPlatformView<VideoSurfaceProperties, MediaPlayer>(video_type, CreateWindowsVideoFactory());
+  context.RegisterPlatformModule<std::shared_ptr<PlayerBackend>, MediaPlayerOptions>(
+      player_type, [](Runtime&, const MediaPlayerOptions& options) -> std::shared_ptr<PlayerBackend> {
+        return CreateWindowsPlayer(options);
+      });
 }
 
 } // namespace huxerui::media::detail

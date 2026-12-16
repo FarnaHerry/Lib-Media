@@ -24,6 +24,45 @@ constexpr bool photos_preview_supported = false;
 
 enum class PreviewSource { Movie, Audio, Photos, Sample };
 
+constexpr const char* kSampleMp4Url = "https://media.w3.org/2010/05/sintel/trailer.mp4";
+constexpr const char* kSampleMp4Key = "preview:sintel-mp4";
+constexpr const char* kSampleHlsUrl =
+    "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8";
+constexpr const char* kSampleHlsKey = "preview:apple-hls";
+
+std::string PresetCacheKey(const std::string& url) {
+  if (url == kSampleMp4Url) {
+    return kSampleMp4Key;
+  }
+  if (url == kSampleHlsUrl) {
+    return kSampleHlsKey;
+  }
+  return {};
+}
+
+std::string PresetMimeType(const std::string& url) {
+  if (url == kSampleMp4Url) {
+    return "video/mp4";
+  }
+  if (url == kSampleHlsUrl) {
+    return "application/x-mpegURL";
+  }
+  return {};
+}
+
+std::string ByteSizeLabel(std::uint64_t bytes) {
+  std::ostringstream out;
+  out << std::fixed << std::setprecision(1);
+  if (bytes >= 1024ull * 1024ull) {
+    out << (static_cast<double>(bytes) / (1024.0 * 1024.0)) << " MB";
+  } else if (bytes >= 1024ull) {
+    out << (static_cast<double>(bytes) / 1024.0) << " KB";
+  } else {
+    out << bytes << " B";
+  }
+  return out.str();
+}
+
 std::string TimeLabel(MediaTime time) {
   const auto seconds = static_cast<long long>(std::max(0.0, time.count()));
   std::ostringstream text;
@@ -33,16 +72,16 @@ std::string TimeLabel(MediaTime time) {
   return text.str();
 }
 
-const char* StatusLabel(MediaPlayerStatus status) {
-  switch (status) {
-    case MediaPlayerStatus::Empty: return "Nothing loaded";
-    case MediaPlayerStatus::Loading: return "Loading";
-    case MediaPlayerStatus::Ready: return "Ready to play";
-    case MediaPlayerStatus::Playing: return "Playing";
-    case MediaPlayerStatus::Paused: return "Paused";
-    case MediaPlayerStatus::Interrupted: return "Interrupted";
-    case MediaPlayerStatus::Ended: return "Finished";
-    case MediaPlayerStatus::Failed: return "Playback failed";
+const char* PhaseLabel(MediaPlaybackPhase phase) {
+  switch (phase) {
+    case MediaPlaybackPhase::Empty: return "Nothing loaded";
+    case MediaPlaybackPhase::Preparing: return "Preparing";
+    case MediaPlaybackPhase::Ready: return "Ready to play";
+    case MediaPlaybackPhase::Playing: return "Playing";
+    case MediaPlaybackPhase::Paused: return "Paused";
+    case MediaPlaybackPhase::Interrupted: return "Interrupted";
+    case MediaPlaybackPhase::Ended: return "Finished";
+    case MediaPlaybackPhase::Failed: return "Playback failed";
   }
   return "Unknown";
 }
@@ -84,23 +123,25 @@ View TransportButton(ImageVariant icon, std::string label, bool enabled, bool pr
 
 [[huxerui::composable]]
 View PlaybackControls(MediaPlayer player, State<std::string> error_message) {
-  const auto state = player.Snapshot();
+  const auto status = player.Status();
   const auto& colors = UseTheme().colors;
   auto seek_draft = UseState(std::optional<float>{});
-  const bool can_play = state.status != MediaPlayerStatus::Empty && state.status != MediaPlayerStatus::Failed;
-  const bool can_seek = state.seekability == MediaSeekability::Seekable
-      && state.progress.duration && state.progress.duration->count() > 0;
-  const float duration = can_seek ? static_cast<float>(state.progress.duration->count()) : 1.0F;
+  auto progress = UseState(MediaPlaybackProgress{});
+  player.OnProgress([progress](const MediaPlaybackProgress& value) { progress = value; });
+  const bool can_play = status.phase != MediaPlaybackPhase::Empty && status.phase != MediaPlaybackPhase::Failed;
+  const bool can_seek = status.seekability == MediaSeekability::Seekable
+      && status.duration && status.duration->count() > 0;
+  const float duration = can_seek ? static_cast<float>(status.duration->count()) : 1.0F;
   const float position = std::clamp(
-      seek_draft->value_or(static_cast<float>(state.progress.position.count())), 0.0F, duration);
+      seek_draft->value_or(static_cast<float>(progress->position.count())), 0.0F, duration);
 
   return Column {
     Row {
-      Text(state.is_seeking ? "Seeking..." : state.is_buffering ? "Buffering..." : StatusLabel(state.status), TextRole::Label)
+      Text(status.is_seeking ? "Seeking..." : status.is_buffering ? "Buffering..." : PhaseLabel(status.phase), TextRole::Label)
           .With(Foreground(colors.primary)),
       Spacer(),
-      Text(TimeLabel(seek_draft->has_value() ? MediaTime(position) : state.progress.position) + " / "
-          + (state.progress.duration ? TimeLabel(*state.progress.duration) : "--:--"), TextRole::Label)
+      Text(TimeLabel(seek_draft->has_value() ? MediaTime(position) : progress->position) + " / "
+          + (status.duration ? TimeLabel(*status.duration) : "--:--"), TextRole::Label)
           .With(Foreground(colors.on_surface_variant)),
     }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
     Slider(position)
@@ -115,18 +156,18 @@ View PlaybackControls(MediaPlayer player, State<std::string> error_message) {
         .With(Enabled{can_seek}, Semantics{.label = "Playback position"}),
     Row {
       TransportButton(app::images::rewind, "Back 10 seconds", can_seek, false, [player, seek_draft, error_message] {
-        if (!player.SeekTo(MediaTime(std::max(0.0, player.Snapshot().progress.position.count() - 10.0))))
+        if (!player.SeekTo(MediaTime(std::max(0.0, player.Progress().position.count() - 10.0))))
           error_message = "Seeking is unavailable.";
         seek_draft = std::optional<float>{};
       }),
-      TransportButton(state.play_when_ready ? app::images::pause : app::images::play,
-          state.play_when_ready ? "Pause" : "Play", can_play, true, [player, error_message] {
-            if (player.Snapshot().play_when_ready) {
+      TransportButton(status.play_when_ready ? app::images::pause : app::images::play,
+          status.play_when_ready ? "Pause" : "Play", can_play, true, [player, error_message] {
+            if (player.Status().play_when_ready) {
               if (!player.Pause()) error_message = "Playback cannot be paused right now.";
             } else if (!player.Play()) error_message = "Playback cannot start for the current media.";
           }),
       TransportButton(app::images::forward, "Forward 10 seconds", can_seek, false, [player, seek_draft, error_message] {
-        const auto current = player.Snapshot().progress;
+        const auto current = player.Progress();
         if (current.duration) {
           if (!player.SeekTo(MediaTime(std::min(current.duration->count(), current.position.count() + 10.0))))
             error_message = "Seeking is unavailable.";
@@ -136,43 +177,56 @@ View PlaybackControls(MediaPlayer player, State<std::string> error_message) {
     }.With(Spacing(24.0F), CrossAlign(CrossAxisAlignment::Center), MainAlign(MainAxisAlignment::Center)),
     Divider(),
     Flow {
-      Chip(app::images::repeat, "Repeat", state.looping)
+      Chip(app::images::repeat, "Repeat", status.looping)
           .OnChanged([player, error_message](bool value) {
             if (!player.SetLooping(value)) error_message = "Repeat cannot be changed right now.";
           }),
-      Chip(app::images::volume, "Mute", state.muted)
+      Chip(app::images::volume, "Mute", status.muted)
           .OnChanged([player, error_message](bool value) {
             if (!player.SetMuted(value)) error_message = "Mute cannot be changed right now.";
+          }),
+      Chip(app::images::forward, "2x", status.playback_rate > 1.5)
+          .OnChanged([player, error_message](bool value) {
+            if (!player.SetPlaybackRate(value ? 2.0 : 1.0)) error_message = "Playback speed cannot be changed right now.";
           }),
     }.With(Spacing(12.0F), MainAlign(MainAxisAlignment::Center)),
     Row {
       Image(app::images::volume).Tint(colors.on_surface_variant)
           .With(Frame{.width = 20.0F, .height = 20.0F}),
-      Slider(static_cast<float>(state.volume))
+      Slider(static_cast<float>(status.volume))
           .OnChanged([player, error_message](float value) {
             if (!player.SetVolume(value)) error_message = "Volume cannot be changed right now.";
           })
           .With(Grow(), Semantics{.label = "Volume"}),
-      Text(std::to_string(static_cast<int>(state.volume * 100)) + "%", TextRole::Label)
+      Text(std::to_string(static_cast<int>(status.volume * 100)) + "%", TextRole::Label)
           .With(Frame{.width = 40.0F}, Foreground(colors.on_surface_variant)),
     }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
   }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
 [[huxerui::composable]]
-View Diagnostics(MediaPlayer player) {
+View Diagnostics(MediaPlayer player, MediaCache cache) {
   auto expanded = UseState(false);
   auto progress_events = UseState(0);
-  player.OnProgress([progress_events](const MediaProgress&) { progress_events += 1; });
+  auto first_frames = UseState(0);
+  player.OnProgress([progress_events](const MediaPlaybackProgress&) { progress_events += 1; });
+  player.OnFirstFrame([first_frames] { first_frames += 1; });
   View details = Column {};
   if (expanded) {
-    const auto state = player.Snapshot();
+    const auto status = player.Status();
+    const auto progress = player.Progress();
     details = Column {
       Text::Format("Progress callbacks: {}", progress_events),
-      Text(state.progress.buffered_ranges
-          ? "Buffered ranges: " + std::to_string(state.progress.buffered_ranges->size())
+      Text::Format("First frames: {} (ready: {})", first_frames, status.first_frame_rendered ? "yes" : "no"),
+      Text(status.video_size
+          ? "Video size: " + std::to_string(static_cast<int>(status.video_size->width)) + "x"
+              + std::to_string(static_cast<int>(status.video_size->height))
+          : "Video size: unavailable"),
+      Text(progress.buffered_ranges
+          ? "Buffered ranges: " + std::to_string(progress.buffered_ranges->size())
           : "Buffered ranges: unavailable"),
-      Text("Backend status: " + std::string(StatusLabel(state.status))),
+      Text("Backend phase: " + std::string(PhaseLabel(status.phase))),
+      Text(cache.IsValid() ? "Cache usage: " + ByteSizeLabel(cache.UsageBytes()) : "Cache: unavailable"),
     }.With(Spacing(8.0F), Padding(12.0F));
   }
   return Column {
@@ -183,18 +237,29 @@ View Diagnostics(MediaPlayer player) {
 }
 
 [[huxerui::composable]]
-View MediaPage(bool music) {
-  auto player = UseMediaPlayer();
+View MediaPage(bool music, MediaCache cache) {
+  MediaPlayerOptions player_options;
+  player_options.buffer_profile = MediaBufferProfile::FastStart;
+  if (cache.IsValid()) {
+    player_options.cache = cache;
+  }
+  auto player = UseMediaPlayer(std::move(player_options));
   auto tasks = UseTaskScope();
   auto picker = UseService<FilePicker>();
-  auto address = UseState(TextEditingValue::FromText(""));
+  auto address = UseState(TextEditingValue::FromText(music ? "" : kSampleMp4Url));
   auto source_name = UseState(std::string{});
   auto error_message = UseState(std::string{});
+  auto cache_notice = UseState(std::string{});
+  auto prefetch_task = UseState(MediaPrefetchTask{});
   auto show_link = UseState(false);
   auto source_revision = UseState(0);
   const int revision = source_revision;
   const auto& colors = UseTheme().colors;
   const bool compact = UseViewportClass() == ViewportClass::Compact;
+
+  Lifecycle([prefetch_task] {
+    return [prefetch_task] { prefetch_task->Cancel(); };
+  });
 
   if constexpr (media_preview::preview_audio_session_supported) {
     const bool has_source = !source_name->empty();
@@ -209,6 +274,24 @@ View MediaPage(bool music) {
         + (error.platform_code.empty() ? "" : " (" + error.platform_code + ")");
   });
 
+  auto load_http = [player, source_name, error_message, source_revision](
+                       std::string url, std::string label, std::string cache_key, std::string mime_type,
+                       MediaTime start_position, bool autoplay) {
+    try {
+      error_message = std::string{};
+      MediaHttpSource http{std::move(url), {}, std::move(cache_key), std::move(mime_type)};
+      if (player.Prepare(MediaSource(std::move(http)), {.start_position = start_position, .use_cache = true})) {
+        source_name = std::move(label);
+        source_revision += 1;
+        if (autoplay) {
+          player.Play();
+        }
+      }
+    } catch (const std::invalid_argument& error) {
+      error_message = error.what();
+    }
+  };
+
   View link_editor = Column {};
   if (show_link) {
     link_editor = Column {
@@ -216,16 +299,63 @@ View MediaPage(bool music) {
           .Placeholder(music ? "https://example.com/audio.mp3" : "https://example.com/video.mp4")
           .OnChanged([address](const TextEditingValue& value) { address = value; })
           .With(Semantics{.label = "Media URL"}),
-      Button("Load URL").OnClick([player, address, source_name, error_message, source_revision, music] {
-        try {
-          error_message = std::string{};
-          if (player.Load(MediaSource(MediaHttpSource{address->text, {}}))) {
-            source_name = music ? "Network audio" : "Network video";
-            source_revision += 1;
+      Flow {
+        Button("Load URL").OnClick([load_http, address, music] {
+          load_http(address->text, music ? "Network audio" : "Network video", PresetCacheKey(address->text),
+                    PresetMimeType(address->text), MediaTime{}, true);
+        }).With(Enabled{!address->text.empty()}),
+        SecondaryAction(Button("Start at 10s").OnClick([load_http, address, music] {
+          load_http(address->text, music ? "Network audio (10s)" : "Network video (10s)",
+                    PresetCacheKey(address->text), PresetMimeType(address->text), MediaTime(10.0), true);
+        }).With(Enabled{!address->text.empty()})),
+        SecondaryAction(Button("Prefetch 1 MB").OnClick([cache, tasks, address, cache_notice, error_message, prefetch_task] {
+          if (!cache.IsValid()) {
+            cache_notice = "Media cache is not ready yet.";
+            return;
           }
-        } catch (const std::invalid_argument& error) { error_message = error.what(); }
-      }).With(Enabled{!address->text.empty()}),
-      Text("Load a direct media link, then press Play.", TextRole::Label)
+          try {
+            error_message = std::string{};
+            prefetch_task->Cancel();
+            cache_notice = "Prefetching 1 MB...";
+            MediaSource source(
+                MediaHttpSource{address->text, {}, PresetCacheKey(address->text), PresetMimeType(address->text)});
+            auto launched = cache.Prefetch(
+                source, {.max_bytes = 1024ull * 1024ull},
+                [tasks, cache_notice](const MediaPrefetchProgress& progress) {
+                  const std::string line = "Prefetched " + ByteSizeLabel(progress.cached_bytes)
+                      + (progress.total_bytes ? " / " + ByteSizeLabel(*progress.total_bytes) : "");
+                  tasks.Post([cache_notice, line] { cache_notice = line; });
+                },
+                [tasks, cache, cache_notice, error_message](std::optional<MediaError> error) {
+                  if (error) {
+                    const std::string msg = error->message;
+                    tasks.Post([cache_notice, error_message, msg] {
+                      cache_notice = "Prefetch failed.";
+                      error_message = "Prefetch error: " + msg;
+                    });
+                    return;
+                  }
+                  const std::uint64_t usage = cache.UsageBytes();
+                  tasks.Post([cache_notice, usage] {
+                    cache_notice = "Prefetch complete (cache: " + ByteSizeLabel(usage) + ")";
+                  });
+                });
+            prefetch_task = std::move(launched);
+          } catch (const std::exception& error) {
+            error_message = error.what();
+          }
+        }).With(Enabled{cache.IsValid() && !address->text.empty()})),
+        SecondaryAction(Button("Clear cache").OnClick([cache, cache_notice, prefetch_task] {
+          prefetch_task->Cancel();
+          cache.Clear();
+          cache_notice = "Cache cleared (0 B)";
+        }).With(Enabled{cache.IsValid()})),
+      }.With(Spacing(10.0F)),
+      Text(cache_notice->empty()
+               ? (cache.IsValid() ? "Cache ready (" + ByteSizeLabel(cache.UsageBytes()) + " used). Load or prefetch a link."
+                                  : "Load a direct media link to play.")
+               : cache_notice.Get(),
+           TextRole::Label)
           .With(Foreground(colors.on_surface_variant)),
     }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
   }
@@ -267,13 +397,21 @@ View MediaPage(bool music) {
                 .name = music ? "Audio" : "Video", .content_types = {music ? "audio/*" : "video/*"}});
             if (!file) co_return;
             error_message = std::string{};
-            if (player.Load(MediaSource(*file))) {
+            if (player.Prepare(MediaSource(*file))) {
               source_name = file->Name().empty() ? "Selected file" : file->Name();
               source_revision += 1;
             }
           } catch (const std::exception& error) { error_message = error.what(); }
         });
       }).With(Enabled{picker->CanOpenFiles()}),
+      (!music ? View(SecondaryAction(Button("Online MP4").OnClick([load_http, address] {
+        address = TextEditingValue::FromText(kSampleMp4Url);
+        load_http(kSampleMp4Url, "Sintel Trailer (Online MP4)", kSampleMp4Key, "video/mp4", MediaTime{}, true);
+      }))) : View{}),
+      (!music ? View(SecondaryAction(Button("Online HLS").OnClick([load_http, address] {
+        address = TextEditingValue::FromText(kSampleHlsUrl);
+        load_http(kSampleHlsUrl, "Apple Bipbop (Online HLS)", kSampleHlsKey, "application/x-mpegURL", MediaTime{}, true);
+      }))) : View{}),
       SecondaryAction(Button(show_link ? "Hide link" : "Open link")
           .OnClick([show_link] { show_link = !show_link; })),
       SecondaryAction(Button("Unload").OnClick([player, source_name, error_message, source_revision] {
@@ -295,7 +433,7 @@ View MediaPage(bool music) {
     error_message->empty() ? View(Column {})
         : Text(error_message).With(Padding(16.0F), Foreground(colors.error),
             Border{colors.error, 1.0F}, CornerRadius(12.0F)),
-    Diagnostics(player).Key(revision),
+    Diagnostics(player, cache).Key(revision),
   }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
@@ -598,6 +736,15 @@ View MediaContent() {
   auto browse = UseState(false);
   auto multiple = UseState(false);
   auto library_selection = UseState(std::make_shared<std::vector<FileReference>>());
+  auto preview_cache = UseState(MediaCache{});
+  Lifecycle([preview_cache] {
+    try {
+      preview_cache = MediaCache::Open({.max_bytes = 64ull * 1024ull * 1024ull});
+    } catch (...) {
+    }
+    return [] {};
+  });
+  const MediaCache cache = preview_cache.Get();
   const std::size_t page = selected;
   const bool compact = UseViewportClass() == ViewportClass::Compact;
   return browse ? MediaLibraryPicker({
@@ -615,7 +762,8 @@ View MediaContent() {
       Text("HUXERUI / MEDIA PREVIEW", TextRole::Label).With(Foreground(UseTheme().colors.on_surface_variant)),
       Tabs({"Video", "Music", "Library", "Frames"}, selected).OnChanged([selected](std::size_t index) { selected = index; }),
       (page == 3 ? FramesPage() :
-       page == 2 ? LibraryPage(browse, multiple, library_selection) : MediaPage(page == 1)).Key(page),
+       page == 2 ? LibraryPage(browse, multiple, library_selection) : MediaPage(page == 1, cache))
+          .Key(page * 2 + (cache.IsValid() ? 1 : 0)),
       Text("Switching pages stops playback and clears the current source.", TextRole::Label)
           .With(Foreground(UseTheme().colors.on_surface_variant)),
     }.With(Frame{.max_width = 1000.0F}, Padding(compact ? 16.0F : 32.0F),

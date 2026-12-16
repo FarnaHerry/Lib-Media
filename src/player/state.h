@@ -1,73 +1,93 @@
 #pragma once
 
 #include "backend.h"
+#include "internal_access.h"
 
+#include <functional>
 #include <map>
+#include <memory>
 #include <thread>
+
 #include <huxerui/state.h>
+#include <huxerui/task.h>
 
-namespace huxerui::media::detail {
+namespace huxerui::media {
 
-class PlayerState : public std::enable_shared_from_this<PlayerState> {
+class MediaPlayer::Impl : public std::enable_shared_from_this<MediaPlayer::Impl> {
 public:
   using Post = std::function<void(std::function<void()>)>;
-  explicit PlayerState(Post post);
+  using PollStarter = std::function<std::function<void()>(std::weak_ptr<Impl>)>;
+
+  explicit Impl(Post post, PollStarter poll_starter = {}, MediaPlayerOptions options = {});
+
+  ~Impl();
+
   void CheckThread() const;
-  void Attach(std::shared_ptr<PlayerBackend> value);
+
+  void Attach(std::shared_ptr<detail::PlayerBackend> value);
+
   void Detach() noexcept;
-  void Receive(PlayerEvent event);
+
+  void Receive(detail::PlayerEvent event);
+
   void Publish(bool force_progress = false);
+
   void Report(MediaError error);
+
   void Poll();
-  void Bind(VideoBinding binding);
-  void Unbind();
-  void StartSeek(MediaTime position);
+
+  void StartSeek(MediaTime position, MediaSeekMode mode = MediaSeekMode::Default);
+
   void CheckLoop();
-  void ResetSource();
+
+  void ResetSource(bool clear_backend);
+
   void FinishEnded();
 
-  MediaPlayerState value;
-  State<MediaPlayerState> observed;
+  void UpdatePolling();
+
+  MediaTime EstimatedPosition() const;
+
+  MediaPlayerOptions options;
+  MediaPlayerStatus status;
+  MediaPlaybackProgress progress;
+  State<MediaPlayerStatus> observed_status;
   State<std::shared_ptr<ExternalTexture>> observed_texture;
-  std::shared_ptr<PlayerBackend> backend;
+  std::shared_ptr<ExternalTexture> texture;
+  std::shared_ptr<detail::PlayerBackend> backend;
   std::optional<MediaSource> source;
   std::uint64_t generation = 0;
   std::uint64_t attachment = 0;
   std::uint64_t seek_serial = 0;
   std::uint64_t active_seek = 0;
-  std::optional<MediaTime> pending_seek;
+  std::optional<std::pair<MediaTime, MediaSeekMode>> pending_seek;
   bool loop_reported = false;
   bool loop_restart = false;
+  bool polling_active = false;
   std::uint64_t next_subscription = 0;
-  std::map<std::uint64_t, std::function<void(const MediaProgress&)>> progress_handlers;
+  std::map<std::uint64_t, std::function<void(const MediaPlayerStatus&)>> status_handlers;
+  std::map<std::uint64_t, std::function<void(const MediaPlaybackProgress&)>> progress_handlers;
+  std::map<std::uint64_t, std::function<void()>> first_frame_handlers;
   std::map<std::uint64_t, std::function<void()>> ended_handlers;
   std::map<std::uint64_t, std::function<void(const MediaError&)>> error_handlers;
   Post post;
 
 private:
+  void NotifyStatus();
+
   void NotifyProgress();
+
+  void NotifyFirstFrame();
+
+  void StopPolling() noexcept;
+
+  PollStarter poll_starter_;
+  std::function<void()> stop_polling_;
+  std::uint64_t status_notification_ = 0;
   std::uint64_t progress_notification_ = 0;
   std::thread::id owner_;
-  MediaProgress published_progress_;
-  VideoBinding video_binding_;
+  MediaPlayerStatus published_status_;
+  MediaPlaybackProgress published_progress_;
 };
 
-struct PlayerAccess {
-  static const auto& Source(const MediaSource& source) {
-    return source.value_;
-  }
-  static const auto& State(const MediaPlayer& player) {
-    return player.state_;
-  }
-  static MediaPlayer Create(std::shared_ptr<PlayerState> state) {
-    return MediaPlayer(std::move(state));
-  }
-  static void Bind(const MediaPlayer& player, VideoBinding binding) {
-    player.state_->Bind(std::move(binding));
-  }
-  static void Unbind(const MediaPlayer& player) {
-    player.state_->Unbind();
-  }
-};
-
-} // namespace huxerui::media::detail
+} // namespace huxerui::media
