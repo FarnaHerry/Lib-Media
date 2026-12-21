@@ -16,11 +16,27 @@ They default to H.264 and AAC respectively. When reading from a container, use t
 data from the `MediaSampleDescription` selected by `TrackDecodeStart`. Audio also uses the sample rate and
 channel layout. [Container read and seek](media-container.md#read-and-seek)
 
-For HEVC decoding, set `VideoDecoderConfig::codec` to `CodecId::Hevc` and supply an `hvcC` record with complete
-out-of-band VPS, SPS, and PPS for a single-layer stream. Request NV12 or I420 for Main and P010 for Main10.
-The first packet after opening or resetting must be a key-marked IDR. P010 stores ten-bit samples in the upper
-bits of little-endian 16-bit words. The SDR example converts BT.601/BT.709 frames and applies container rotation.
-See the [HEVC matrix](#hevc) for backend and CPU layout availability.
+### AVC and HEVC decoder input
+
+Pass the track's `avcC` or `hvcC` record and one complete length-prefixed picture per packet. The record
+declares the NAL length width. The [container layer](media-container.md#sample-descriptions) retains the
+original sample entry and bytes. A decoder works on its own copy.
+
+- Start AVC with a marked IDR. HEVC also accepts marked CRA and BLA pictures. At CRA or BLA startup,
+  submit leading pictures in decode order. RASL pictures that need the previous GOP produce no output.
+  Continuous decoding through a CRA preserves these pictures.
+- If a record omits parameter sets, the first marked picture must supply the missing sets before its slices.
+  `Create()` defers platform opening until then. `Probe()` needs a complete record and reports `Unsupported`
+  for this deferred case. A seek or reset starts from the original record again.
+- Repeated sets are stripped from the private copy. Changes are matched by NAL type and parameter set ID.
+  A change requires a marked random-access picture within the configured geometry and output depth.
+  The previous decoder drains before replacement. No intermediate end-of-stream event reaches the caller.
+  Parameter sets and the assembled record are bounded to 64 KiB. After a seek, supply a point that
+  contains or references all required sets in its description.
+
+Use `CodecId::Hevc` for single-layer Main or Main10. Request NV12 or I420 for Main and P010 for Main10.
+P010 stores ten-bit samples in the upper bits of little-endian 16-bit words. The SDR example converts
+BT.601/BT.709 frames and applies container rotation. See the [HEVC matrix](#hevc) for backend and CPU layouts.
 
 ## Implementation layout
 
@@ -46,10 +62,20 @@ than decoder internals. iOS and macOS keep independent platform implementations.
 ## Capability queries
 
 `AudioDecoder`, `VideoDecoder`, `AudioEncoder`, and `VideoEncoder` each provide a static asynchronous
-`QueryCapabilities(completion)` and a corresponding typed snapshot. The audio decoder also accepts
-`QueryCapabilities(codec, completion)`. AAC uses its existing discovery path. Opus, FLAC, and MP3 use one
-48 kHz stereo reference configuration to establish positive evidence. A rejected reference leaves codec availability
-and untested choices unknown. Use `Probe()` to check the actual configuration.
+`QueryCapabilities(codec, completion)` with a typed result. Omitting the codec selects AAC-LC for audio
+or H.264 for video. Only H.264 populates the profile list. Use `Probe()` for the actual configuration.
+
+| Query | Evidence |
+| --- | --- |
+| AAC-LC and H.264 | Adapter discovery as described below |
+| HEVC, VP8, VP9, AV1 and ProRes video | A representative CPU configuration for an implemented direction. Only the tested pixel format gains positive evidence. |
+| Opus, FLAC, MP3 and ALAC decoding | A 48 kHz stereo reference, plus known multichannel layouts when a software backend is present |
+| Vorbis decoding, FLAC and MP3 encoding | Availability and input or output candidates from the compiled software backend |
+| AC-3, E-AC-3 and DTS decoding | Compressed import only. Built-in decoding reports `Unsupported`. |
+
+A failed reference configuration leaves other combinations unknown. Missing optional encoders and
+statically unsupported mappings report `Unsupported`. A successful query can therefore represent an
+unavailable codec.
 
 ```cpp
 VideoEncoder::QueryCapabilities([](CodecResult<VideoEncoderCapabilities> result) {
@@ -76,7 +102,7 @@ and keep callback captures alive. No session callback, wakeup, or output queue i
   bounds. Empty optionals stay unknown; no library maximum is presented as a device maximum. Intervals are bounds,
   may contain holes, and can depend on other settings; discrete candidates and complete probes remain necessary.
 - `hardware_acceleration` reports whether this adapter can use hardware for some configuration when reliably known.
-  It does not identify the implementation a future `Create()` will select. No hardware preference API is added.
+  A video session can express an acceleration preference. The actual implementation depends on the complete configuration.
 - Video encoder profiles expose `no_b_frames`, `automatic_b_frames`, and `bounded_b_frames` separately.
   `maximum_b_frames = 0` means no positive numeric bound is usable; an empty value means the ceiling is unknown.
   A supported automatic policy neither requires B pictures nor implies numeric control.
@@ -186,7 +212,8 @@ with fully opaque alpha. The Frames example uses P010 for SDR display.
 On macOS, set `VideoEncoderConfig::codec = CodecId::ProRes` and supply the desired MOV sample entry.
 Use CPU P210 for 422 profiles and CPU Ayuv16 for 4444 profiles. Supply even dimensions, a full visible
 rectangle, square pixels, and video-range samples. The 4444 path uses VideoToolbox software encoding to
-preserve packed 16-bit alpha. Each packet is an independent picture with matching PTS and DTS and an empty
+preserve packed 16-bit alpha. The queue keeps one eight-byte-per-pixel plane for 4444 and XQ. An unsupported
+`ExpectedFrameRate` hint does not prevent ProRes creation. Picture timing comes from submitted PTS and duration. Each packet is an independent picture with matching PTS and DTS and an empty
 initialization record. Pass `VideoEncodeFormat::sample_entry` and `PacketFraming::CodecPacket` to the MOV
 writer. Size `max_packet_bytes` for the largest picture and leave room for at least two packet reservations.
 [MOV encoding](media-container.md#sample-descriptions) · [Apple ProRes](https://www.apple.com/final-cut-pro/docs/Apple_ProRes.pdf)
@@ -215,6 +242,13 @@ rate and matching layout. Mono, stereo, 5.1 back, and 7.1 decode to PCM in WAVE 
 after opening or resetting initializes the overlap and emits no PCM. Each following packet emits at most
 one PCM block with its submitted PTS. Pass the decode-start packet returned by the demuxer after a seek.
 [Vorbis container mapping](media-container.md#vorbis) · [Bundled sources](../third_party/README.md)
+
+### Audio encoder bitrates
+
+AAC-LC uses `AudioEncoderConfig::bitrate` as a target in bits per second. Adapters accept an adjusted
+rate when the platform preserves the codec, sample rate, channel count and initialization data. A platform
+can reject a target at configuration time. The Windows system AAC encoder accepts 96, 128, 160 or 192 kbit/s.
+FLAC ignores the target. MP3 requires a standard CBR value.
 
 ### FLAC and MP3 encoding
 
@@ -445,6 +479,27 @@ positive duration remain authoritative, including variable frame intervals. PTS 
 rational time and after microsecond rounding. Use a new session to change geometry, profile, bitrate, or color metadata.
 `bitrate` sets the target average in bits per second. The encoder may adjust the target. On Linux, the library
 converts the target to the nearest whole kbit/s within the GStreamer encoder's property range.
+Use `bitrate_mode` to request variable or constant rate control. `Automatic` keeps the backend default.
+An optional `peak_bitrate` must be at least the target, fit a signed 32-bit integer and use automatic or
+variable mode. The peak applies over a rate-control window. Individual packets can vary in size even
+with constant rate control. Use `max_packet_bytes` for the separate packet allocation limit.
+
+Both video configurations accept `acceleration` with `Automatic`, `PreferHardware`, or `PreferSoftware`.
+Encoder `realtime` is a latency hint. Storage, layout, and mandatory codec requirements take priority.
+Explicit rate controls that the adapter cannot provide return `Unsupported`. Always check the full
+configuration and handle output errors.
+
+| Adapter | AVC and HEVC rate controls | Selection and latency |
+| --- | --- | --- |
+| macOS and iOS | Average rate, optional one-second data rate limit, or constant rate where VideoToolbox accepts it | VideoToolbox hardware preference where available and a real-time hint. ProRes 4444 retains software encoding for alpha. |
+| Android | MediaCodec VBR or CBR, without a portable peak limit | System selection by default. A software preference tries the system C2 AVC/HEVC codec first. Real-time priority is optional. |
+| Windows | Media Foundation CBR, unconstrained VBR or peak-constrained VBR when the transform accepts them | CPU or D3D11 storage determines the transform path. Real-time control depends on the transform. |
+| Linux | GStreamer average bitrate only | Decoder factory preference among compatible elements. The CPU AVC encoder can select a faster preset. |
+| Web | WebCodecs variable or constant rate where accepted, without a peak limit | Hardware preference and quality or real-time latency mode. A dropped picture fails the encode. |
+
+The optional libaom encoder runs on CPU with VBR or CBR and optional real-time usage. ProRes uses
+profile-defined compression. Neither accepts a peak bitrate.
+
 `key_frame_interval` is a target distance in pictures. `RequestKeyFrame()` coalesces requests for a future IDR; it does
 not identify a specific input picture. Packet `key_frame` is derived from actual IDR syntax.
 
@@ -483,17 +538,17 @@ fails with `ResourceExhausted`. Platform codec allocations and bounded conversio
 | Android | NDK MediaCodec API 28+; Main/High numeric B bounds require API 29+, with codec confirmation for positive bounds; interpretable packed I420/NV12 CPU input or Surface input | Baseline, Main, and High MP4 readback from CPU and Surface input on Android 12 (TAS-AN00), including Surface recording with 4 Mbps negotiated to 4.8 Mbps |
 | iOS | Independent VideoToolbox implementation; zero or Auto B pictures; positive numeric bounds return `Unsupported` | Simulator Baseline/Main/High round trips and High profile automatic B pictures with variable-frame-rate MP4 readback |
 | macOS | Independent VideoToolbox implementation with the same B-policy limitation | Native H.264 round trips and two-slot output regression on Apple Silicon |
-| Web | WebCodecs quality mode; Baseline with zero/Auto, Main/High with Auto only | Chrome C++/WASM Baseline/Main/High round trips and Node bridge contracts |
+| Web | WebCodecs quality mode by default. Baseline with zero/Auto, Main/High with Auto only | Chrome C++/WASM Baseline/Main/High round trips and Node bridge contracts |
 
 The library minimum on Android remains API 23; video encoding resolves newer NDK entry points at runtime and
-returns `Unsupported` below API 28. Android pairs the requested AVC profile with a level that fits the coded
+returns `Unsupported` below API 28. Android pairs the requested AVC or HEVC profile with a level that fits the coded
 dimensions, frame rate, and target bitrate. It starts at the lowest eligible level and uses MediaCodec format
 support when available, then confirms the configuration on the encoder. MediaCodec receives the B-picture bound
 separately and may use fewer B pictures. The output configuration carries the level emitted by MediaCodec.
 Linux requires installed x264/parser plugins and does not install them for the
 application. Apple `MaxFrameDelayCount` bounds retained work; it is not treated as a numeric B-picture bound.
 WebCodecs has no portable exact B control, so Main/High with the default zero policy returns `Unsupported`.
-Web uses quality mode because realtime mode permits dropped pictures. A nonterminal flush makes progress within
+Web defaults to quality mode. Real-time mode permits dropped pictures, which the library reports as an error. A nonterminal flush makes progress within
 the reserved window without discarding accepted input. Probe success does not guarantee later output negotiation.
 
 ### HEVC
@@ -506,7 +561,9 @@ packets can be muxed with the `hvc1` sample entry. The first encoded picture mus
 identify actual IDR pictures. When configuring a decoder or muxer, use the codec, initialization record, and
 coded/visible geometry from the format event.
 
-Use `Probe()` with the full configuration for HEVC. The video `QueryCapabilities()` snapshots describe H.264.
+Use `QueryCapabilities(CodecId::Hevc, completion)` for candidates and `Probe()` for the full configuration.
+Android and Web account for the longest dimension, luma sample rate, and the bitrates of Main and High tiers.
+The encoder checks requested SDR range, primaries, transfer, and matrix against the HEVC sequence header.
 The available component, CPU pixel layout, bit depth, and B-picture policy can vary independently.
 When a backend omits DTS, export can use PTS as decode time only when decode order is known to match presentation order.
 The example uses automatic B-picture selection for HEVC on Web and the iOS Simulator. On Web, it checks that
@@ -630,6 +687,10 @@ On macOS, Windows, and Linux with `HuxerUI::testing` available, `media_container
 PCM across a zero-pre-skip Ogg link, WAV sample counts, and movie export and readback. Windows and Linux check that the
 MP3 waveform begins at the start of the trimmed WAV. The Linux run also verifies Main and rotated Main10 preview export.
 The Matroska HEVC case verifies packet copy and repeated preview seeks where the decoder is available.
+The macOS MP4 cases cover `avc3` with a PPS change, `hev1` with repeated parameter sets, deferred
+initialization, and preview after seeking. The open-GOP fixture verifies continuous presentation and
+entry at two CRA pictures. Native encoder tests exercise accepted VBR, peak and CBR controls, explicit
+HEVC BT.709 color and all six macOS ProRes sample entries.
 For Web, build `media_container_preview_tests` and serve the generated `tests/container_preview_wasm.html` with its
 JS/WASM/data files. Click **Run preview checks** to authorize browser audio. The test exercises VP8 and VP9 with Opus,
 repeated seeks, WebM/MKV packet copy, and audio packet copy with a yielding application callback. Regular and fragmented

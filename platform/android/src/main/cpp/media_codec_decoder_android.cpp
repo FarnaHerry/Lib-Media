@@ -65,6 +65,7 @@ struct SurfacePicture final : PlatformVideoStorage {
       : PlatformVideoStorage(format.width, format.height, format.pixel_format), output(std::move(output)), index(index) {
     this->output->Acquire();
   }
+
   ~SurfacePicture() override { output->Release(index, false); }
 
   std::shared_ptr<SurfaceOutput> output;
@@ -98,7 +99,11 @@ public:
     } else if (video->codec == CodecId::Av1) {
       mime = "video/av01";
     }
-    codec_ = AMediaCodec_createDecoderByType(mime);
+    if (video && video->acceleration == VideoAcceleration::PreferSoftware &&
+        (video->codec == CodecId::Hevc || video->codec == CodecId::H264))
+      codec_ = AMediaCodec_createCodecByName(hevc ? "c2.android.hevc.decoder" : "c2.android.avc.decoder");
+    const bool selected_software = codec_ != nullptr;
+    if (!codec_) codec_ = AMediaCodec_createDecoderByType(mime);
     if (!codec_) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "No Android decoder for this MIME type"));
     auto* format = AMediaFormat_new();
     if (!format) return CodecResult<void>::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot allocate decoder MediaFormat"));
@@ -154,6 +159,13 @@ public:
       if (!window) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Cannot open the Android decoder surface"));
     }
     auto status = AMediaCodec_configure(codec_, format, window, nullptr, 0);
+    if (selected_software && status != AMEDIA_OK) {
+      const auto retired = AMediaCodec_delete(std::exchange(codec_, nullptr));
+      if (retired != AMEDIA_OK) return CodecResult<void>::Failure(AndroidError(retired, "Cannot retire software video decoder"));
+      codec_ = AMediaCodec_createDecoderByType(mime);
+      if (!codec_) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Cannot reopen video decoder"));
+      status = AMediaCodec_configure(codec_, format, window, nullptr, 0);
+    }
     const auto deleted = AMediaFormat_delete(format_owner.release());
     if (status != AMEDIA_OK) return CodecResult<void>::Failure(window ?
         Error(CodecErrorCode::Unsupported, "MediaCodec rejected its output surface", std::to_string(status)) :
@@ -165,6 +177,7 @@ public:
     if (preview_) surface_output_ = std::make_shared<SurfaceOutput>(codec_);
     return CodecResult<void>::Success();
   }
+
   CodecResult<SubmitStatus> Submit(const EncodedPacket& packet) override {
     Bytes converted;
     auto bytes = packet.data.AsBytes();
@@ -177,6 +190,7 @@ public:
     if (mp3_ && queued.Succeeded() && queued.Value() == SubmitStatus::Accepted) mp3_->Expect(packet.pts);
     return queued;
   }
+
   CodecResult<std::optional<BackendOutput>> Poll() override {
     using R = CodecResult<std::optional<BackendOutput>>;
     if (eos_) return R::Success(std::nullopt);
@@ -235,8 +249,11 @@ public:
     }
     return result;
   }
+
   CodecResult<SubmitStatus> Finish() override { return Queue({}, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM); }
+
   bool PresentationOrdered() const noexcept override { return images_ || surface_output_; }
+
   CodecResult<void> Close() override {
     std::optional<CodecError> error;
     if (surface_output_) surface_output_->Retire();
@@ -256,6 +273,7 @@ public:
     images_.reset();
     return error ? CodecResult<void>::Failure(*error) : CodecResult<void>::Success();
   }
+
 private:
   CodecResult<std::optional<BackendOutput>> SurfaceFrame(std::size_t index, MediaTimestamp pts) {
     using R = CodecResult<std::optional<BackendOutput>>;
@@ -295,6 +313,7 @@ private:
     std::int32_t value;
     return format_ && AMediaFormat_getInt32(format_, key, &value) ? value : fallback;
   }
+
   CodecResult<SubmitStatus> Queue(std::span<const std::byte> bytes, std::int64_t pts, std::uint32_t flags) {
     using R = CodecResult<SubmitStatus>;
     const auto index = AMediaCodec_dequeueInputBuffer(codec_, 0);
@@ -308,6 +327,7 @@ private:
     if (status != AMEDIA_OK) return R::Failure(AndroidError(status, "MediaCodec input queue failed"));
     return R::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<std::optional<BackendOutput>> Copy(std::span<const std::byte> bytes, MediaTimestamp pts) {
     using R = CodecResult<std::optional<BackendOutput>>;
     auto storage = std::make_shared<Bytes>(bytes.begin(), bytes.end());
@@ -383,6 +403,7 @@ private:
   bool started_ = false, eos_ = false, pending_eos_ = false;
 };
 } // namespace
+
 std::unique_ptr<DecoderBackend> MakeDecoderBackend() { return std::make_unique<AndroidDecoder>(); }
 
 void InstallSurfacePreview(ApplicationContext& context) {

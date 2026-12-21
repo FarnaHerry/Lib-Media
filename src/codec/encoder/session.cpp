@@ -37,6 +37,7 @@ CodecResult<std::shared_ptr<AudioEncoderState>> AudioEncoderState::Create(AudioE
     return R::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot start audio encoder worker", error.what()));
   }
 }
+
 AudioEncoderState::Credit::~Credit() {
   bool signal;
   {
@@ -53,11 +54,13 @@ AudioEncoderState::Credit::~Credit() {
 #endif
   }
 }
+
 void AudioEncoderState::Credit::Shrink(std::size_t size) {
   std::lock_guard lock(budget->mutex);
   budget->bytes -= bytes - size;
   bytes = size;
 }
+
 std::shared_ptr<AudioEncoderState::Credit> AudioEncoderState::Reserve(const std::shared_ptr<Budget>& budget,
     std::size_t bytes, std::size_t max_items, std::size_t max_bytes) {
   std::lock_guard lock(budget->mutex);
@@ -69,6 +72,7 @@ std::shared_ptr<AudioEncoderState::Credit> AudioEncoderState::Reserve(const std:
   budget->bytes += bytes;
   return credit;
 }
+
 void AudioEncoderState::ScheduleLocked(unsigned delay) {
 #ifdef __EMSCRIPTEN__
   if (scheduled_) return;
@@ -79,6 +83,7 @@ void AudioEncoderState::ScheduleLocked(unsigned delay) {
   worker_->Schedule(delay);
 #endif
 }
+
 #ifdef __EMSCRIPTEN__
 void AudioEncoderState::CreditAvailable() {
   std::lock_guard lock(mutex_);
@@ -87,10 +92,12 @@ void AudioEncoderState::CreditAvailable() {
   ScheduleLocked();
 }
 #endif
+
 CodecError AudioEncoderState::StateError() const {
   if (phase_ == Phase::Closed) return Error(CodecErrorCode::Closed, "Audio encoder is closed");
   return failure_.value_or(Error(CodecErrorCode::InvalidState, "Audio encoder is not running"));
 }
+
 CodecResult<SubmitStatus> AudioEncoderState::Submit(const AudioFrame& frame) {
   using R = CodecResult<SubmitStatus>;
   std::lock_guard lock(mutex_);
@@ -124,6 +131,7 @@ CodecResult<SubmitStatus> AudioEncoderState::Submit(const AudioFrame& frame) {
     return R::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot copy encoder PCM input"));
   }
 }
+
 CodecResult<std::optional<AudioEncodeOutput>> AudioEncoderState::Read() {
   using R = CodecResult<std::optional<AudioEncodeOutput>>;
   std::lock_guard lock(mutex_);
@@ -135,6 +143,7 @@ CodecResult<std::optional<AudioEncodeOutput>> AudioEncoderState::Read() {
   ScheduleLocked();
   return R::Success(std::move(result));
 }
+
 CodecResult<void> AudioEncoderState::Finish() {
   std::lock_guard lock(mutex_);
   if (phase_ == Phase::Draining || phase_ == Phase::Ended) return CodecResult<void>::Success();
@@ -143,6 +152,7 @@ CodecResult<void> AudioEncoderState::Finish() {
   ScheduleLocked();
   return CodecResult<void>::Success();
 }
+
 CodecResult<void> AudioEncoderState::Reset() {
   std::lock_guard lock(mutex_);
   if (phase_ == Phase::Resetting) return CodecResult<void>::Success();
@@ -153,6 +163,7 @@ CodecResult<void> AudioEncoderState::Reset() {
   ScheduleLocked();
   return CodecResult<void>::Success();
 }
+
 void AudioEncoderState::Close() noexcept {
   std::lock_guard lock(mutex_);
   if (phase_ == Phase::Closed) return;
@@ -160,6 +171,7 @@ void AudioEncoderState::Close() noexcept {
   ++generation_;
   if (!cleaned_) ScheduleLocked();
 }
+
 AudioEncoderState::Retired AudioEncoderState::Clear() {
   Retired retired;
   retired.input.swap(input_);
@@ -171,6 +183,7 @@ AudioEncoderState::Retired AudioEncoderState::Clear() {
   waiting_credit_ = finish_sent_ = eos_queued_ = extra_reserved_ = false;
   return retired;
 }
+
 void AudioEncoderState::Fail(CodecError error, std::uint64_t generation) {
   std::lock_guard lock(mutex_);
   if (generation != generation_ || phase_ == Phase::Closed || phase_ == Phase::Failed) return;
@@ -178,6 +191,7 @@ void AudioEncoderState::Fail(CodecError error, std::uint64_t generation) {
   phase_ = Phase::Failed;
   wake_pending_ = true;
 }
+
 void AudioEncoderState::Notify() {
   bool admitted;
   {
@@ -187,6 +201,7 @@ void AudioEncoderState::Notify() {
   }
   if (admitted && config_.wakeup) config_.wakeup();
 }
+
 void AudioEncoderState::Cleanup() {
   auto result = backend_ ? backend_->Close() : CodecResult<void>::Success();
   if (cleanup_failure_) result = CodecResult<void>::Failure(*cleanup_failure_);
@@ -213,6 +228,7 @@ void AudioEncoderState::Cleanup() {
   worker_->Finish(std::move(result), std::move(completion));
 #endif
 }
+
 void AudioEncoderState::Run(bool capacity) {
   std::uint64_t generation;
   Phase phase;
@@ -279,6 +295,7 @@ void AudioEncoderState::Run(bool capacity) {
   }
   if (terminal) Cleanup();
 }
+
 void AudioEncoderState::End(AudioEncoderEnd end) {
   if (eos_queued_) return;
   if (phase_ != Phase::Draining || !input_.empty() || assembly_samples_ || (input_samples_ && !finish_sent_))
@@ -305,6 +322,7 @@ void AudioEncoderState::End(AudioEncoderEnd end) {
   eos_queued_ = true;
   wake_pending_ = true;
 }
+
 void AudioEncoderState::Publish(AudioEncoderBackendOutput value, std::uint64_t generation) {
   std::lock_guard lock(mutex_);
   if (generation != generation_ || phase_ == Phase::Closed || phase_ == Phase::Failed) return;
@@ -345,6 +363,7 @@ void AudioEncoderState::Publish(AudioEncoderBackendOutput value, std::uint64_t g
     wake_pending_ = true;
   } else End(std::get<AudioEncoderEnd>(value));
 }
+
 void AudioEncoderState::Process(std::uint64_t generation) {
   for (unsigned step = 0; step < 32; ++step) {
     {
@@ -413,8 +432,10 @@ void AudioEncoderState::Process(std::uint64_t generation) {
   std::lock_guard lock(mutex_);
   ScheduleLocked();
 }
+
 VideoEncoderState::VideoEncoderState(VideoEncoderConfig config, VideoEncoderFactory factory, std::size_t frame_bytes)
     : config_(std::move(config)), factory_(std::move(factory)), frame_bytes_(frame_bytes) {}
+
 CodecResult<std::shared_ptr<VideoEncoderState>> VideoEncoderState::Create(VideoEncoderConfig config, VideoEncoderFactory factory) {
   using R = CodecResult<std::shared_ptr<VideoEncoderState>>;
   auto valid = ValidateVideoEncoderConfig(config);
@@ -434,6 +455,7 @@ CodecResult<std::shared_ptr<VideoEncoderState>> VideoEncoderState::Create(VideoE
     return R::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot start video encoder worker", error.what()));
   }
 }
+
 VideoEncoderState::Credit::~Credit() {
   bool signal;
   {
@@ -449,10 +471,12 @@ VideoEncoderState::Credit::~Credit() {
 #endif
   }
 }
+
 void VideoEncoderState::Credit::Shrink(std::size_t size) {
   std::lock_guard lock(budget->mutex);
   budget->bytes -= bytes - size; bytes = size;
 }
+
 std::shared_ptr<VideoEncoderState::Credit> VideoEncoderState::Reserve(const std::shared_ptr<Budget>& budget,
     std::size_t bytes, std::size_t max_items, std::size_t max_bytes) {
   std::lock_guard lock(budget->mutex);
@@ -462,6 +486,7 @@ std::shared_ptr<VideoEncoderState::Credit> VideoEncoderState::Reserve(const std:
   ++budget->items; budget->bytes += bytes;
   return credit;
 }
+
 void VideoEncoderState::ScheduleLocked(unsigned delay) {
 #ifdef __EMSCRIPTEN__
   if (scheduled_) return;
@@ -471,6 +496,7 @@ void VideoEncoderState::ScheduleLocked(unsigned delay) {
   worker_->Schedule(delay);
 #endif
 }
+
 #ifdef __EMSCRIPTEN__
 void VideoEncoderState::CreditAvailable() {
   std::lock_guard lock(mutex_);
@@ -478,10 +504,12 @@ void VideoEncoderState::CreditAvailable() {
   wake_pending_ = true; ScheduleLocked();
 }
 #endif
+
 CodecError VideoEncoderState::StateError() const {
   if (phase_ == Phase::Closed) return Error(CodecErrorCode::Closed, "Video encoder is closed");
   return failure_.value_or(Error(CodecErrorCode::InvalidState, "Video encoder is not running"));
 }
+
 CodecResult<SubmitStatus> VideoEncoderState::Submit(const VideoFrame& frame) {
   using R = CodecResult<SubmitStatus>;
   std::lock_guard lock(mutex_);
@@ -508,16 +536,20 @@ CodecResult<SubmitStatus> VideoEncoderState::Submit(const VideoFrame& frame) {
       auto owner = std::make_shared<Storage>(Storage{credit, Bytes(frame_bytes_)});
       const auto layout = config_.input.pixel_format;
       CopyVideoEncoderPixels(frame, layout, owner->bytes);
-      const auto sample = VideoComponentBytes(layout);
-      const auto row = std::size_t(config_.input.width) * sample;
-      const auto luma = row * config_.input.height;
       BufferReference pixels(owner->bytes, owner);
-      copy.planes.push_back({pixels.Slice(0, luma), row, sample});
-      if (layout != VideoPixelFormat::I420)
-        copy.planes.push_back({pixels.Slice(luma, frame_bytes_ - luma), row, sample * 2});
-      else {
-        copy.planes.push_back({pixels.Slice(luma, luma / 4), row / 2, 1});
-        copy.planes.push_back({pixels.Slice(luma + luma / 4, luma / 4), row / 2, 1});
+      if (layout == VideoPixelFormat::Ayuv16) {
+        copy.planes.push_back({pixels, std::size_t(config_.input.width) * 8, 8});
+      } else {
+        const auto sample = VideoComponentBytes(layout);
+        const auto row = std::size_t(config_.input.width) * sample;
+        const auto luma = row * config_.input.height;
+        copy.planes.push_back({pixels.Slice(0, luma), row, sample});
+        if (layout == VideoPixelFormat::I420) {
+          copy.planes.push_back({pixels.Slice(luma, luma / 4), row / 2, 1});
+          copy.planes.push_back({pixels.Slice(luma + luma / 4, luma / 4), row / 2, 1});
+        } else {
+          copy.planes.push_back({pixels.Slice(luma, frame_bytes_ - luma), row, sample * 2});
+        }
       }
     }
     ScheduleLocked(); input_.push_back(std::move(copy));
@@ -528,6 +560,7 @@ CodecResult<SubmitStatus> VideoEncoderState::Submit(const VideoFrame& frame) {
     return R::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot retain video encoder input"));
   }
 }
+
 CodecResult<std::optional<VideoEncodeOutput>> VideoEncoderState::Read() {
   using R = CodecResult<std::optional<VideoEncodeOutput>>;
   std::lock_guard lock(mutex_);
@@ -538,12 +571,14 @@ CodecResult<std::optional<VideoEncodeOutput>> VideoEncoderState::Read() {
   ScheduleLocked();
   return R::Success(std::move(value));
 }
+
 CodecResult<void> VideoEncoderState::RequestKeyFrame() {
   std::lock_guard lock(mutex_);
   if (phase_ != Phase::Running) return CodecResult<void>::Failure(StateError());
   key_requested_ = true; ScheduleLocked();
   return CodecResult<void>::Success();
 }
+
 CodecResult<void> VideoEncoderState::Finish() {
   std::lock_guard lock(mutex_);
   if (phase_ == Phase::Draining || phase_ == Phase::Ended) return CodecResult<void>::Success();
@@ -551,6 +586,7 @@ CodecResult<void> VideoEncoderState::Finish() {
   phase_ = Phase::Draining; ScheduleLocked();
   return CodecResult<void>::Success();
 }
+
 CodecResult<void> VideoEncoderState::Reset() {
   std::lock_guard lock(mutex_);
   if (phase_ == Phase::Resetting) return CodecResult<void>::Success();
@@ -559,12 +595,14 @@ CodecResult<void> VideoEncoderState::Reset() {
   ++generation_; phase_ = Phase::Resetting; ScheduleLocked();
   return CodecResult<void>::Success();
 }
+
 void VideoEncoderState::Close() noexcept {
   std::lock_guard lock(mutex_);
   if (phase_ == Phase::Closed) return;
   phase_ = Phase::Closed; ++generation_;
   if (!cleaned_) ScheduleLocked();
 }
+
 VideoEncoderState::Retired VideoEncoderState::Clear() {
   Retired retired;
   retired.input.swap(input_); retired.output.swap(output_); retired.pending.swap(pending_);
@@ -572,11 +610,13 @@ VideoEncoderState::Retired VideoEncoderState::Clear() {
   waiting_credit_ = finish_sent_ = eos_queued_ = key_requested_ = false; needs_key_frame_ = true; b_run_ = 0;
   return retired;
 }
+
 void VideoEncoderState::Fail(CodecError error, std::uint64_t generation) {
   std::lock_guard lock(mutex_);
   if (generation != generation_ || phase_ == Phase::Closed || phase_ == Phase::Failed) return;
   failure_ = std::move(error); phase_ = Phase::Failed; wake_pending_ = true;
 }
+
 void VideoEncoderState::Notify() {
   bool admitted;
   {
@@ -585,6 +625,7 @@ void VideoEncoderState::Notify() {
   }
   if (admitted && config_.wakeup) config_.wakeup();
 }
+
 void VideoEncoderState::Cleanup() {
   auto result = backend_ ? backend_->Close() : CodecResult<void>::Success();
   if (cleanup_failure_) result = CodecResult<void>::Failure(*cleanup_failure_);
@@ -607,6 +648,7 @@ void VideoEncoderState::Cleanup() {
   worker_->Finish(std::move(result), std::move(completion));
 #endif
 }
+
 void VideoEncoderState::Run(bool capacity) {
   std::uint64_t generation; Phase phase;
   {
@@ -664,6 +706,7 @@ void VideoEncoderState::Run(bool capacity) {
   }
   if (terminal) Cleanup();
 }
+
 void VideoEncoderState::Publish(VideoEncoderBackendOutput value, std::uint64_t generation) {
   std::lock_guard lock(mutex_);
   if (generation != generation_ || phase_ == Phase::Closed || phase_ == Phase::Failed) return;
@@ -728,6 +771,7 @@ void VideoEncoderState::Publish(VideoEncoderBackendOutput value, std::uint64_t g
     output_.push_back(EndOfStream{}); eos_queued_ = true; wake_pending_ = true;
   }
 }
+
 void VideoEncoderState::Process(std::uint64_t generation) {
   for (unsigned step = 0; step < 32; ++step) {
     bool key = false;

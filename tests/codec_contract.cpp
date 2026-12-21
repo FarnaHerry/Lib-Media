@@ -23,7 +23,9 @@ void* operator new(std::size_t size) {
   if (auto* memory = std::malloc(size ? size : 1)) return memory;
   throw std::bad_alloc();
 }
+
 void operator delete(void* memory) noexcept { std::free(memory); }
+
 void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 using namespace huxerui;
@@ -32,6 +34,7 @@ using namespace huxerui::media::detail;
 using State = DecoderState<AudioDecodeOutput>;
 namespace {
 void Check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+
 #ifdef _WIN32
 void WindowsVideoColor() {
   Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)), "Could not initialize COM");
@@ -60,6 +63,7 @@ void WindowsVideoColor() {
   }
 }
 #endif
+
 template<class Predicate> void Eventually(Predicate predicate, const char* message) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (std::chrono::steady_clock::now() < deadline) {
@@ -95,6 +99,7 @@ struct WorkerExit {
 class Fake final : public DecoderBackend {
 public:
   explicit Fake(std::shared_ptr<Control> control) : control_(std::move(control)) {}
+
   CodecResult<void> Open(const DecoderConfig& config) override {
 #ifndef __EMSCRIPTEN__
     static thread_local WorkerExit worker_exit;
@@ -108,6 +113,7 @@ public:
     ++control_->opened;
     return CodecResult<void>::Success();
   }
+
   CodecResult<SubmitStatus> Submit(const EncodedPacket& packet) override {
     unsigned empty = 0;
     control_->byte.compare_exchange_strong(empty, std::to_integer<unsigned>(packet.data.AsBytes()[0]));
@@ -115,7 +121,9 @@ public:
     ++control_->submitted;
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
+
   std::uint32_t PresentationTimescale() const noexcept override { return control_->presentation_timescale; }
+
   CodecResult<std::optional<BackendOutput>> Poll() override {
     using R = CodecResult<std::optional<BackendOutput>>;
     {
@@ -130,7 +138,9 @@ public:
     if (finished_ && !eos_) { eos_ = true; return R::Success(BackendOutput{EndOfStream{}}); }
     return R::Success(std::nullopt);
   }
+
   CodecResult<SubmitStatus> Finish() override { finished_ = true; return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted); }
+
   CodecResult<void> Close() override {
     std::unique_lock lock(control_->mutex);
     control_->close_entered = true;
@@ -154,6 +164,7 @@ AudioDecoderConfig Config() {
   config.limits = {2, 2, 4, 32768};
   return config;
 }
+
 std::shared_ptr<State> Create(const std::shared_ptr<Control>& control, bool close_in_wakeup = false) {
   auto config = Config();
   config.wakeup = [control, close_in_wakeup] {
@@ -169,12 +180,15 @@ std::shared_ptr<State> Create(const std::shared_ptr<Control>& control, bool clos
   Check(created.Succeeded(), "Fake session creation failed");
   return std::move(created).Value();
 }
+
 EncodedPacket Packet(int position, unsigned byte = 5) {
   return {Own(Bytes{std::byte(byte)}), {position, 48000}, {}, {}, true};
 }
+
 void Ready(const std::shared_ptr<Control>& control) {
   Eventually([&] { return control->wakeups > 0; }, "Session did not initialize");
 }
+
 AudioFrame ReadFrame(const std::shared_ptr<State>& state) {
   std::optional<AudioFrame> frame;
   Eventually([&] {
@@ -187,6 +201,7 @@ AudioFrame ReadFrame(const std::shared_ptr<State>& state) {
   }, "Decoder did not produce a frame");
   return std::move(*frame);
 }
+
 void AllocationFailureReturnsCredit() {
   auto control = std::make_shared<Control>();
   auto state = Create(control); Ready(control);
@@ -205,6 +220,7 @@ void AllocationFailureReturnsCredit() {
   state->Close();
   Eventually([&] { return control->cleaned == 1; }, "Cleanup did not complete after allocation failure");
 }
+
 void PlatformTimestampRounding() {
   auto control = std::make_shared<Control>();
   control->presentation_timescale = 10000000;
@@ -219,6 +235,7 @@ void PlatformTimestampRounding() {
   state->Close();
   Eventually([&] { return control->cleaned == 1; }, "Timestamp test did not clean up");
 }
+
 #ifndef __EMSCRIPTEN__
 void IndependentWorkerCleanup() {
   auto blocked = std::make_shared<Control>();
@@ -279,6 +296,7 @@ void IndependentWorkerCleanup() {
   Check(blocked->cleanup_after_exit, "First session reported cleanup before worker exit");
 }
 #endif
+
 void RetainedBudgetAndCopy() {
   auto control = std::make_shared<Control>();
   auto state = Create(control); Ready(control);
@@ -331,6 +349,7 @@ void RetainedBudgetAndCopy() {
   Check(!state->Read().Succeeded() && !state->Finish().Succeeded() && !state->Reset().Succeeded(), "Closed state accepted operations");
   state->Close(); Check(control->cleaned == 1, "Repeated cleanup callback");
 }
+
 void StartingAndCallbackClose() {
   auto control = std::make_shared<Control>();
   control->block_open = true;
@@ -355,6 +374,7 @@ void StartingAndCallbackClose() {
   Eventually([&] { return callback->cleaned == 1; }, "Close in wakeup deadlocked");
   Check(callback->wakeups == 1 && callback->closed == 1, "Close in wakeup delivered extra callbacks");
 }
+
 void CleanupFailureAndPending() {
   auto control = std::make_shared<Control>();
   control->block_close = true; control->fail_close = true;
@@ -373,6 +393,7 @@ void CleanupFailureAndPending() {
   Eventually([&] { return control->cleaned == 1; }, "Cleanup failure not delivered");
   Check(control->cleanup_failed, "Release failure was disguised as successful cleanup");
 }
+
 void ConcurrentBarriers() {
   auto control = std::make_shared<Control>();
   auto state = Create(control); Ready(control);
@@ -404,6 +425,7 @@ void ConcurrentBarriers() {
   Eventually([&] { return control->cleaned == 1; }, "Concurrent barrier cleanup did not complete");
   Check(!unexpected && accepted > 0, "Concurrent queue/control calls violated lifecycle semantics");
 }
+
 void Values() {
   const auto maximum = std::numeric_limits<std::int64_t>::max();
   const auto minimum = std::numeric_limits<std::int64_t>::min();
@@ -430,6 +452,22 @@ void Values() {
   Check(!audio.Validate(), "Truncated PCM accepted");
   auto malformed = ParseAvc(Bytes{std::byte{1}});
   Check(!malformed.Succeeded(), "Malformed avcC accepted");
+}
+
+void HevcPackets() {
+  VideoDecoderConfig config{.initialization_data = Bytes(23), .codec = CodecId::Hevc};
+  for (unsigned type : {1, 6, 8, 9, 16, 17, 18, 19, 20, 21, 22}) {
+    EncodedPacket packet{Own({std::byte{3}, std::byte(type << 1), std::byte{1}, std::byte{128}}), {0, 1}, {}, {}, true};
+    NalSample sample;
+    Check(ValidatePacket(packet, config, false, &sample).Succeeded(), "HEVC slice classification failed");
+    const bool random = type >= 16 && type <= 21;
+    Check(ValidatePacket(packet, config, true).Succeeded() == random && sample.random_access == random,
+          "HEVC random access accepted the wrong picture type");
+    Check(sample.rasl == (type == 8 || type == 9) && sample.leading == (type >= 6 && type <= 9) &&
+          sample.suppress_rasl == (type == 21 || (type >= 16 && type <= 18)), "Incorrect HEVC leading picture policy");
+    packet.key_frame = false;
+    Check(!ValidatePacket(packet, config, true).Succeeded(), "Accepted an unmarked HEVC entry picture");
+  }
 }
 
 void VpxPackets() {
@@ -462,12 +500,13 @@ void VpxPackets() {
         "VP9 codec feature validation lost the level or accepted truncation");
 }
 } // namespace
+
 int main() {
   try {
 #ifdef _WIN32
     WindowsVideoColor();
 #endif
-    Values(); VpxPackets(); AllocationFailureReturnsCredit(); PlatformTimestampRounding();
+    Values(); HevcPackets(); VpxPackets(); AllocationFailureReturnsCredit(); PlatformTimestampRounding();
 #ifndef __EMSCRIPTEN__
     IndependentWorkerCleanup();
 #endif

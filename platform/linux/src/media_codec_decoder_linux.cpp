@@ -143,6 +143,15 @@ public:
     auto* compatible = gst_element_factory_list_filter(factories, decoder_caps, GST_PAD_SINK, FALSE);
     if (sequence) gst_caps_unref(decoder_caps);
     GstElement* decoder = nullptr;
+    if (const auto* video = std::get_if<VideoDecoderConfig>(&config_);
+        video && video->acceleration != VideoAcceleration::Automatic) {
+      for (auto* item = compatible; item && !decoder; item = item->next) {
+        auto* factory = GST_ELEMENT_FACTORY(item->data);
+        const bool hardware = gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_HARDWARE);
+        if (hardware == (video->acceleration == VideoAcceleration::PreferHardware))
+          decoder = gst_element_factory_create(factory, nullptr);
+      }
+    }
     for (auto* item = compatible; item && !decoder; item = item->next)
       decoder = gst_element_factory_create(GST_ELEMENT_FACTORY(item->data), nullptr);
     gst_plugin_feature_list_free(compatible);
@@ -190,6 +199,7 @@ public:
       return CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, "GStreamer cannot start decoding"));
     return CodecResult<void>::Success();
   }
+
   CodecResult<SubmitStatus> Submit(const EncodedPacket& packet) override {
     using R = CodecResult<SubmitStatus>;
     const auto bytes = packet.data.AsBytes();
@@ -222,6 +232,7 @@ public:
     }
     return pushed;
   }
+
   CodecResult<std::optional<BackendOutput>> Poll() override {
     using R = CodecResult<std::optional<BackendOutput>>;
     auto* message = gst_bus_pop_filtered(bus_, GST_MESSAGE_ERROR);
@@ -254,6 +265,7 @@ public:
     }
     return R::Success(BackendOutput{std::move(result).Value()});
   }
+
   CodecResult<SubmitStatus> Finish() override {
     using R = CodecResult<SubmitStatus>;
     if (!mp3_drain_frame_.empty()) {
@@ -271,6 +283,7 @@ public:
     finished_ = true;
     return R::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<void> Close() override {
     bool failed = false;
     if (pipeline_) {
@@ -281,6 +294,7 @@ public:
     if (failed) return CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, "GStreamer failed to enter NULL during cleanup"));
     return CodecResult<void>::Success();
   }
+
 private:
   CodecResult<SubmitStatus> Push(std::span<const std::byte> bytes, GstClockTime pts, GstClockTime dts,
       GstClockTime duration, bool key_frame) {
@@ -396,5 +410,6 @@ private:
   bool finished_ = false, eos_ = false;
 };
 } // namespace
+
 std::unique_ptr<DecoderBackend> MakeDecoderBackend() { return std::make_unique<GstreamerDecoder>(); }
 } // namespace huxerui::media::detail

@@ -23,9 +23,11 @@ using namespace huxerui;
 using namespace huxerui::media;
 namespace {
 void Check(bool value, const std::string& message) { if (!value) throw std::runtime_error(message); }
+
 template<class T> void Require(const CodecResult<T>& value) {
   if (!value.Succeeded()) throw std::runtime_error(value.Error().message + " (" + value.Error().platform_code + ")");
 }
+
 template<class F> void Eventually(F work, const char* message) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
   do {
@@ -38,6 +40,7 @@ template<class F> void Eventually(F work, const char* message) {
   } while (std::chrono::steady_clock::now() < deadline);
   throw std::runtime_error(message);
 }
+
 VideoEncoderConfig Config(H264Profile profile, std::optional<std::uint32_t> bframes, VideoPixelFormat layout = VideoPixelFormat::NV12,
     std::uint32_t height = 240, std::uint32_t width = 320) {
   VideoEncoderConfig config;
@@ -46,9 +49,11 @@ VideoEncoderConfig Config(H264Profile profile, std::optional<std::uint32_t> bfra
   config.frame_rate_numerator = 30000; config.frame_rate_denominator = 1001;
   return config;
 }
+
 MediaTimestamp PictureTime(unsigned index, bool variable) {
   return {90000 + std::int64_t(index) * 3003 + (variable && index % 2 ? 900 : 0), 90000};
 }
+
 VideoFrame Frame(const VideoEncoderConfig& config, unsigned index, bool variable) {
   const auto width = config.input.width, height = config.input.height;
   const bool ten_bit = config.input.pixel_format == VideoPixelFormat::P010;
@@ -126,6 +131,7 @@ bool IsB(const EncodedPacket& packet) {
   }
   return false;
 }
+
 Encoded Encode(VideoEncoderConfig config, unsigned count, bool request_key = false, bool variable = false,
     std::span<const VideoFrame> images = {}) {
   if (request_key) config.key_frame_interval = 1000;
@@ -231,6 +237,7 @@ Encoded Encode(VideoEncoderConfig config, unsigned count, bool request_key = fal
   Check(std::ranges::equal(snapshot, retained.AsBytes()), "Retained video bytes changed");
   return encoded;
 }
+
 void Decode(const Encoded& encoded, const VideoEncoderConfig& input) {
   if (encoded.packets.empty()) return;
   VideoDecoderConfig config;
@@ -300,6 +307,7 @@ void Decode(const Encoded& encoded, const VideoEncoderConfig& input) {
   else std::cout << " SDK texture watermark verified";
   std::cout << '\n';
 }
+
 bool Supported(const VideoEncoderConfig& config) {
   auto done = std::make_shared<std::atomic<bool>>(false);
   auto failure = std::make_shared<std::optional<CodecError>>();
@@ -309,6 +317,8 @@ bool Supported(const VideoEncoderConfig& config) {
   });
   Eventually([&] { return done->load(); }, "Video capability probe stalled");
   if (!*failure) return true;
+  if (config.codec == CodecId::ProRes)
+    Check((*failure)->message.find("ExpectedFrameRate") == std::string::npos, "Optional ProRes frame rate rejected the session");
   if ((*failure)->code != CodecErrorCode::Unsupported) throw std::runtime_error((*failure)->message);
   std::cout << "Unsupported " << (config.codec == CodecId::Hevc ? "HEVC" : config.codec == CodecId::Av1 ? "AV1" :
       config.codec == CodecId::ProRes ? config.prores_sample_entry : "H.264")
@@ -337,31 +347,134 @@ std::vector<EncodedPacket> MoviePackets(MediaDemuxer& demux) {
   return packets;
 }
 
-std::vector<VideoFrame> DecodeProRes(MediaDemuxer& demux, VideoPixelFormat output) {
-  const auto& track = demux.Tracks().front();
-  const auto& description = track.descriptions.front();
-  VideoDecoderConfig config{.width = *description.coded_width, .height = *description.coded_height,
-      .output = output, .codec = CodecId::ProRes, .prores_sample_entry = description.sample_entry};
-  const auto packets = MoviePackets(demux);
+std::vector<VideoFrame> DecodePictures(const VideoDecoderConfig& config, std::span<const EncodedPacket> packets, unsigned skipped = 0) {
   auto decoder = Take(VideoDecoder::Create(config));
   std::vector<VideoFrame> frames;
   bool ended = false;
   const auto drain = [&] {
     while (auto next = Take(decoder.TryRead())) {
       if (auto* frame = std::get_if<VideoFrame>(&*next)) {
-        Check(frame->Validate() && frame->format.pixel_format == output, "ProRes changed the frame layout");
+        Check(frame->Validate() && frame->format.pixel_format == config.output, "Decoder changed the frame layout");
         frames.push_back(std::move(*frame));
-      } else ended = true;
+      } else if (std::holds_alternative<EndOfStream>(*next)) ended = true;
     }
   };
   for (const auto& packet : packets) Eventually([&] {
     drain();
     return Take(decoder.TrySubmit(packet)) == SubmitStatus::Accepted;
-  }, "ProRes decoder input stalled");
+  }, "Movie decoder input stalled");
   Take(decoder.Finish());
-  Eventually([&] { drain(); return ended; }, "ProRes decoder drain stalled");
-  Check(frames.size() == packets.size(), "ProRes decoder changed the picture count");
+  Eventually([&] { drain(); return ended; }, "Movie decoder drain stalled");
+  Check(frames.size() + skipped == packets.size(), "Movie decoder changed the picture count");
   return frames;
+}
+
+std::vector<VideoFrame> DecodeProRes(MediaDemuxer& demux, VideoPixelFormat output) {
+  const auto tracks = demux.Tracks();
+  const auto& description = tracks.front().descriptions.front();
+  return DecodePictures({.width = *description.coded_width, .height = *description.coded_height,
+      .output = output, .codec = CodecId::ProRes, .prores_sample_entry = description.sample_entry}, MoviePackets(demux));
+}
+
+void InBandPictures(const std::filesystem::path& fixtures, bool hevc) {
+  const File file((fixtures / (hevc ? "inband-hev1.mp4" : "inband-avc3.mp4")).u8string());
+  auto movie = Take(MediaDemuxer::Open(Take(file.OpenRandomAccess())));
+  const auto& track = movie.Tracks().front();
+  const auto& description = track.descriptions.front();
+  const auto packets = MoviePackets(movie);
+  Check(packets.size() == 18 && description.sample_entry == (hevc ? "hev1" : "avc3"), "In-band video import failed");
+  VideoDecoderConfig config{.initialization_data = description.initialization_data, .width = *description.coded_width,
+      .height = *description.coded_height, .codec = description.codec};
+  const auto frames = DecodePictures(config, packets);
+  for (std::size_t i = 0; i < packets.size(); ++i)
+    Check(frames[i].pts == packets[i].pts, "Parameter change lost presentation timing");
+  for (const auto index : {12, 0, 6}) {
+    const auto anchor = Take(movie.Seek(track.id, packets[index + 2].pts, SeekDirection::AtOrBefore));
+    Check(anchor && anchor->presentation_time == packets[index].pts, "In-band seek chose the wrong boundary");
+    auto item = Take(movie.Read());
+    if (item && std::holds_alternative<TrackDecodeStart>(*item)) item = Take(movie.Read());
+    const auto* packet = item ? std::get_if<ContainerPacket>(&*item) : nullptr;
+    Check(packet && packet->pts == packets[index].pts && packet->sync_sample == true, "Seek lost a sync picture");
+    const auto seek = DecodePictures(config, std::span(packets).subspan(index, 3));
+    Check(seek.front().pts == frames[index].pts && seek.back().pts == frames[index + 2].pts,
+          "Seek failed across a configuration boundary");
+  }
+  // A record can declare length and profile while all parameter sets arrive in the first packet.
+  config.initialization_data.resize(hevc ? 23 : 7);
+  config.initialization_data.back() = {};
+  if (!hevc) config.initialization_data[5] = std::byte{0xe0};
+  auto decoder = Take(VideoDecoder::Create(config));
+  auto missing = packets.front();
+  auto bytes = missing.data.AsBytes();
+  while (bytes.size() > 4) {
+    const auto header = std::to_integer<unsigned>(bytes[4]);
+    if (hevc ? ((header >> 1) & 63) < 32 : (header & 31) == 5) break;
+    std::size_t size = 0;
+    for (const auto b : bytes.first(4)) size = size * 256 + std::to_integer<unsigned>(b);
+    Check(size <= bytes.size() - 4, "Truncated fixture header");
+    bytes = bytes.subspan(4 + size);
+  }
+  Check(bytes.size() > 4, "Missing fixture IDR");
+  missing.data = missing.data.Slice(missing.data.AsBytes().size() - bytes.size(), bytes.size());
+  Eventually([&] {
+    auto result = decoder.TrySubmit(missing);
+    if (result.Succeeded()) {
+      Check(result.Value() == SubmitStatus::WouldBlock, "Accepted an IDR with missing parameter sets");
+      return false;
+    }
+    Check(result.Error().code == CodecErrorCode::InvalidData, "Unexpected startup packet error");
+    return true;
+  }, "Incomplete decoder never requested input");
+  decoder.Close();
+  const auto deferred = DecodePictures(config, packets);
+  Check(deferred.back().pts == frames.back().pts, "Deferred opening changed the final presentation timestamp");
+  std::cout << description.sample_entry << " parameter sets, random access and deferred opening passed\n";
+}
+
+void OpenGop(const std::filesystem::path& fixtures, const File& file) {
+  const File input((fixtures / "open-gop.h265").u8string());
+  auto raw = Take(MediaDemuxer::Open(Take(input.OpenRandomAccess())));
+  auto track = raw.Tracks().front();
+  track.timescale = 30;
+  const auto& description = track.descriptions.front();
+  auto mux = Take(MediaMuxer::Open(Take(file.OpenRandomAccess(FileAccessMode::ReadWrite, FileOpenMode::CreateNew)),
+      ContainerFormat::Mp4, std::span(&track, 1)));
+  // Presentation indices from the original 30 fps sequence in bitstream order.
+  constexpr int pts[]{0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 12, 10, 11, 15, 13, 14, 17, 16};
+  std::int64_t index = 0;
+  while (auto item = Take(raw.Read())) {
+    if (auto* packet = std::get_if<ContainerPacket>(&*item)) {
+      Check(index < std::size(pts), "Unexpected Annex B picture");
+      packet->pts = MediaTimestamp{pts[index], 30};
+      packet->dts = MediaTimestamp{index - 1, 30};
+      packet->duration = MediaTimestamp{1, 30};
+      Check(!Take(mux.TryWrite(*packet)), "HEVC MP4 writer blocked");
+      ++index;
+    }
+  }
+  Check(index == std::size(pts), "Raw HEVC reader lost pictures");
+  Take(mux.Finish());
+  auto movie = Take(MediaDemuxer::Open(Take(file.OpenRandomAccess())));
+  VideoDecoderConfig config{.initialization_data = description.initialization_data, .width = *description.coded_width,
+      .height = *description.coded_height, .codec = description.codec};
+  const auto packets = MoviePackets(movie);
+  const auto frames = DecodePictures(config, packets);
+  Check(frames.size() == index, "Continuous decode dropped leading pictures");
+  for (int i = 0; i < index; ++i) Check(frames[i].pts == MediaTimestamp{i + 1, 30}, "Incorrect open GOP media PTS after DTS rebasing");
+  for (int key : {4, 10}) {
+    const auto anchor = Take(movie.Seek(track.id, {pts[key], 30}, SeekDirection::AtOrBefore));
+    Check(anchor && anchor->kind == SeekPoint::Kind::Independent && anchor->decode_start_pts == packets[key].pts,
+          "hvc1 seek failed to recognize CRA");
+    std::vector<EncodedPacket> after;
+    while (auto item = Take(movie.Read())) {
+      if (auto* packet = std::get_if<ContainerPacket>(&*item))
+        after.push_back({std::move(packet->data), *packet->pts, packet->dts, packet->duration, packet->sync_sample.value_or(false)});
+    }
+    Check(after.size() == packets.size() - key, "Open GOP seek changed the number of compressed packets");
+    const auto seek = DecodePictures(config, after, 2);
+    Check(seek.front().pts == packets[key].pts && seek.back().pts == frames.back().pts,
+          "CRA seek failed to skip only the initial RASL pictures");
+  }
 }
 
 void WriteExtendedMovie(const File& file, const Encoded& encoded, ContainerFormat container) {
@@ -422,6 +535,26 @@ void ExtendedVideo(const std::filesystem::path& fixtures) {
     std::cout << "AV1 encode, fMP4 and decode passed for " << (layout == VideoPixelFormat::P010 ? 10 : 8) << " bits\n";
   }
 #if defined(__APPLE__) && TARGET_OS_OSX
+  InBandPictures(fixtures, false);
+  InBandPictures(fixtures, true);
+  OpenGop(fixtures, File((temporary / "open-gop.mp4").u8string()));
+  auto variable = Config(H264Profile::High, 0);
+  variable.bitrate_mode = VideoBitrateMode::Variable;
+  variable.peak_bitrate = 4'000'000;
+  variable.realtime = true;
+  variable.acceleration = VideoAcceleration::PreferHardware;
+  if (Supported(variable)) Decode(Encode(variable, 8, false, false), variable);
+  auto constant = variable;
+  constant.bitrate_mode = VideoBitrateMode::Constant;
+  constant.peak_bitrate.reset();
+  if (Supported(constant)) Decode(Encode(constant, 8, false, false), constant);
+  auto color = Config(H264Profile::High, 0);
+  color.codec = CodecId::Hevc;
+  color.input.range = ColorRange::Limited;
+  color.input.primaries = ColorPrimaries::BT709;
+  color.input.transfer = ColorTransfer::BT709;
+  color.input.matrix = ColorMatrix::BT709;
+  if (Supported(color)) Decode(Encode(color, 8, false, false), color);
   const auto decode = [&](const char* name, VideoPixelFormat format) {
     const File file((fixtures / name).u8string());
     auto movie = Take(MediaDemuxer::Open(Take(file.OpenRandomAccess())));
@@ -729,6 +862,7 @@ void CheckBrowserTextureInput() {
 }
 #endif
 }
+
 #ifdef __EMSCRIPTEN__
 int main() {
 #else

@@ -17,7 +17,11 @@ unsigned Big16(HevcBytes bytes, std::size_t offset = 0) {
 
 class HevcBits {
 public:
-  explicit HevcBits(HevcBytes nal) : data_(nal.subspan(2)) {}
+  explicit HevcBits(HevcBytes nal, unsigned header = 2) {
+    if (nal.size() < header) throw std::invalid_argument("Truncated NAL header");
+    data_ = nal.subspan(header);
+  }
+
   unsigned Read(unsigned count) {
     if (count > 32) throw std::invalid_argument("Invalid HEVC field width");
     unsigned result = 0;
@@ -37,6 +41,7 @@ public:
     }
     return result;
   }
+
   unsigned Unsigned() {
     unsigned zeros = 0;
     while (!Read(1)) if (++zeros > 30) throw std::invalid_argument("HEVC syntax exceeds integer bounds");
@@ -94,11 +99,11 @@ HevcConfiguration ParseHevcConfiguration(HevcBytes config, bool hvc1, bool colle
   return result;
 }
 
-bool IsHevcIdr(HevcBytes bytes, unsigned length_size, bool hvc1, bool single_layer) {
+HevcPicture InspectHevc(HevcBytes bytes, unsigned length_size, bool hvc1, bool single_layer) {
   if (length_size != 1 && length_size != 2 && length_size != 4)
     throw std::invalid_argument("Invalid HEVC NAL length size");
   std::uint64_t picture_layers = 0;
-  bool idr = true;
+  HevcPicture picture{64, false};
   while (!bytes.empty()) {
     if (bytes.size() < length_size) throw std::invalid_argument("Truncated HEVC NAL length");
     std::uint32_t length = 0;
@@ -107,7 +112,8 @@ bool IsHevcIdr(HevcBytes bytes, unsigned length_size, bool hvc1, bool single_lay
     if (length > bytes.size()) throw std::invalid_argument("Invalid HEVC sample NAL length");
     const auto nal = bytes.first(length);
     const auto type = HevcNalType(nal);
-    if (hvc1 && type >= 32 && type <= 34) throw std::invalid_argument("hvc1 sample contains in-band parameter sets");
+    if (type >= 32 && type <= 34) picture.parameter_sets = true;
+    if (hvc1 && picture.parameter_sets) throw std::invalid_argument("hvc1 sample contains in-band parameter sets");
     if (type < 32) {
       if (nal.size() < 3) throw std::invalid_argument("Truncated HEVC slice header");
       const auto layer = (Big16(nal) >> 3) & 63;
@@ -120,16 +126,30 @@ bool IsHevcIdr(HevcBytes bytes, unsigned length_size, bool hvc1, bool single_lay
       if (!first_slice && !started) throw std::invalid_argument("HEVC sample begins inside a coded picture");
       if (first_slice) {
         picture_layers |= mask;
-        idr &= type == 19 || type == 20;
+        if (!layer) picture.type = type;
       }
     }
     bytes = bytes.subspan(length);
   }
   if (!picture_layers) throw std::invalid_argument("HEVC sample has no coded picture");
-  return idr;
+  return picture;
 }
 
-HevcSequence ReadHevcSequence(HevcBytes sps) {
+unsigned ParameterSetId(HevcBytes nal, bool hevc) {
+  HevcBits bits(nal, hevc ? 2 : 1);
+  if (hevc) {
+    const auto type = HevcNalType(nal);
+    if (type == 32) return bits.Read(4);
+    if (type == 33) return ReadHevcSequence(nal).id;
+  } else if ((Octet(nal) & 31) == 7) {
+    bits.Read(24);
+  }
+  const auto id = bits.Unsigned();
+  if (id > (hevc ? 63u : 255u)) throw std::invalid_argument("Invalid parameter set ID");
+  return id;
+}
+
+HevcSequence ReadHevcSequence(HevcBytes sps, bool read_color) {
   if (HevcNalType(sps) != 33 || (Big16(sps) & 0x01f8))
     throw std::invalid_argument("Expected a single-layer HEVC SPS");
   HevcBits bits(sps);
@@ -147,7 +167,8 @@ HevcSequence ReadHevcSequence(HevcBytes sps) {
     if (flags[i] & 2) { bits.Read(32); bits.Read(32); bits.Read(24); }
     if (flags[i] & 1) bits.Read(8);
   }
-  if (bits.Unsigned() > 15) throw std::invalid_argument("Invalid HEVC SPS ID");
+  info.id = bits.Unsigned();
+  if (info.id > 15) throw std::invalid_argument("Invalid HEVC SPS ID");
   info.chroma_format = bits.Unsigned();
   if (info.chroma_format != 1) throw std::invalid_argument("HEVC sequence requires 4:2:0 chroma");
   info.width = bits.Unsigned();
@@ -165,6 +186,63 @@ HevcSequence ReadHevcSequence(HevcBytes sps) {
   info.visible_height = info.height - info.top - bottom;
   info.luma_bits = 8 + bits.Unsigned();
   info.chroma_bits = 8 + bits.Unsigned();
+  if (!read_color) return info;
+
+  const auto poc = bits.Unsigned();
+  if (poc > 12) throw std::invalid_argument("Invalid HEVC picture order field");
+  for (unsigned i = bits.Read(1) ? 0 : sub_layers; i <= sub_layers; ++i) {
+    bits.Unsigned(); bits.Unsigned(); bits.Unsigned();
+  }
+  for (unsigned i = 0; i < 6; ++i) bits.Unsigned();
+  if (bits.Read(1) && bits.Read(1)) {
+    for (unsigned size = 0; size < 4; ++size) {
+      for (unsigned matrix = 0; matrix < 6; matrix += size == 3 ? 3 : 1) {
+        if (!bits.Read(1)) bits.Unsigned();
+        else {
+          if (size > 1) bits.Unsigned();
+          for (unsigned i = 0; i < (size ? 64u : 16u); ++i) bits.Unsigned();
+        }
+      }
+    }
+  }
+  bits.Read(2);
+  if (bits.Read(1)) {
+    bits.Read(8); bits.Unsigned(); bits.Unsigned(); bits.Read(1);
+  }
+  const auto sets = bits.Unsigned();
+  if (sets > 64) throw std::invalid_argument("Too many HEVC short-term reference sets");
+  unsigned references = 0;
+  for (unsigned i = 0; i < sets; ++i) {
+    if (i && bits.Read(1)) {
+      bits.Read(1); bits.Unsigned();
+      unsigned used = 0;
+      for (unsigned j = 0; j <= references; ++j) if (bits.Read(1) || bits.Read(1)) ++used;
+      references = used;
+    } else {
+      const auto negative = bits.Unsigned();
+      references = negative + bits.Unsigned();
+      if (references > 64) throw std::invalid_argument("Too many HEVC reference pictures");
+      for (unsigned j = 0; j < references; ++j) { bits.Unsigned(); bits.Read(1); }
+    }
+  }
+  if (bits.Read(1)) {
+    const auto count = bits.Unsigned();
+    if (count > 32) throw std::invalid_argument("Too many HEVC long-term references");
+    for (unsigned i = 0; i < count; ++i) bits.Read(poc + 5);
+  }
+  bits.Read(2);
+  if (!bits.Read(1)) return info;
+  if (bits.Read(1) && bits.Read(8) == 255) bits.Read(32);
+  if (bits.Read(1)) bits.Read(1);
+  if (bits.Read(1)) {
+    bits.Read(3);
+    info.full_range = bits.Read(1);
+    if (bits.Read(1)) {
+      info.primaries = bits.Read(8);
+      info.transfer = bits.Read(8);
+      info.matrix = bits.Read(8);
+    }
+  }
   return info;
 }
 

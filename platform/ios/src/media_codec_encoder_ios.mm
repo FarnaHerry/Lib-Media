@@ -40,11 +40,7 @@ public:
     UInt32 bitrate = config.bitrate;
     status = AudioConverterSetProperty(converter_, kAudioConverterEncodeBitRate, sizeof(bitrate), &bitrate);
     if (status) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AudioConverter rejected AAC bitrate", std::to_string(status)));
-    UInt32 size = sizeof(bitrate);
-    status = AudioConverterGetProperty(converter_, kAudioConverterEncodeBitRate, &size, &bitrate);
-    if (status || bitrate != config.bitrate)
-      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AudioConverter changed AAC bitrate", std::to_string(status)));
-    size = sizeof(output);
+    UInt32 size = sizeof(output);
     status = AudioConverterGetProperty(converter_, kAudioConverterCurrentOutputStreamDescription, &size, &output);
     if (status || output.mFormatID != kAudioFormatMPEG4AAC || output.mSampleRate != input.mSampleRate ||
         output.mChannelsPerFrame != input.mChannelsPerFrame || output.mFramesPerPacket != 1024)
@@ -58,11 +54,13 @@ public:
     priming_ = ReadPriming();
     return CodecResult<void>::Success();
   }
+
   CodecResult<SubmitStatus> Submit(std::span<const std::byte> pcm, std::uint32_t, std::int64_t) override {
     if (input_offset_ < input_.size()) return CodecResult<SubmitStatus>::Success(SubmitStatus::WouldBlock);
     input_.assign(pcm.begin(), pcm.end()); input_offset_ = 0;
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<std::optional<AudioEncoderBackendOutput>> Poll() override {
     using R = CodecResult<std::optional<AudioEncoderBackendOutput>>;
     if (eos_) return R::Success(std::nullopt);
@@ -100,10 +98,12 @@ public:
     }
     return R::Success(std::nullopt);
   }
+
   CodecResult<SubmitStatus> Finish() override {
     finished_ = true;
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<void> Close() override {
     OSStatus status = noErr;
     if (converter_) { status = AudioConverterDispose(converter_); converter_ = nullptr; }
@@ -131,6 +131,7 @@ private:
     buffers->mBuffers[0] = {self.config_.input.ChannelCount(), static_cast<UInt32>(self.borrowed_.size()), self.borrowed_.data()};
     return noErr;
   }
+
   std::optional<std::uint64_t> ReadPriming() const {
     AudioConverterPrimeInfo info{};
     UInt32 size = sizeof(info);
@@ -146,12 +147,14 @@ private:
   bool described_ = false, finished_ = false, eos_ = false;
 };
 } // namespace
+
 std::unique_ptr<AudioEncoderBackend> MakeAudioEncoderBackend() { return std::make_unique<IOSAudioEncoder>(); }
 namespace {
 struct VideoToolboxFailure { CodecError error; };
 void VideoStatus(OSStatus status, const char* text, CodecErrorCode code = CodecErrorCode::PlatformFailure) {
   if (status) throw VideoToolboxFailure{Error(code, text, std::to_string(status))};
 }
+
 template<class T, class F> CodecResult<T> VideoGuard(F work) {
   try {
     if constexpr (std::is_void_v<T>) { work(); return CodecResult<void>::Success(); }
@@ -169,8 +172,14 @@ public:
       const bool ten_bit = config.input.pixel_format == VideoPixelFormat::P010;
       if (TARGET_OS_SIMULATOR && hevc && config.max_b_frames)
         throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, "Simulator HEVC encoding requires automatic B-picture selection")};
+      NSDictionary* specification = nil;
+      if (@available(iOS 17.4, *)) {
+        if (config.acceleration != VideoAcceleration::Automatic)
+          specification = @{(__bridge NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder:
+              @(config.acceleration == VideoAcceleration::PreferHardware)};
+      }
       VideoStatus(VTCompressionSessionCreate(kCFAllocatorDefault, config.input.width, config.input.height,
-          hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, nullptr, nullptr, nullptr, Output, this, &session_),
+          hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, (__bridge CFDictionaryRef)specification, nullptr, nullptr, Output, this, &session_),
           "Cannot create video compression session", CodecErrorCode::Unsupported);
       const auto profile = hevc ? (ten_bit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) :
           config.profile == H264Profile::Baseline ? kVTProfileLevel_H264_Baseline_AutoLevel :
@@ -180,8 +189,18 @@ public:
       Property(kVTCompressionPropertyKey_AllowFrameReordering, reorder ? kCFBooleanTrue : kCFBooleanFalse);
       // Simulator encoders can expose frame reordering without the Open GOP control.
       Property(kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse, !reorder || TARGET_OS_SIMULATOR);
-      VideoStatus(SetInteger(kVTCompressionPropertyKey_AverageBitRate, config.bitrate),
-          "VideoToolbox rejected AverageBitRate", CodecErrorCode::Unsupported);
+      if (config.bitrate_mode == VideoBitrateMode::Constant) {
+        if (@available(macOS 13.0, iOS 16.0, *))
+          Property(kVTCompressionPropertyKey_ConstantBitRate, (__bridge CFNumberRef)@(config.bitrate));
+        else
+          throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, "Constant bitrate is unavailable")};
+      } else {
+        Property(kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(config.bitrate));
+        if (config.peak_bitrate) {
+          NSArray* limits = @[@((*config.peak_bitrate + 7u) / 8u), @1.0];
+          Property(kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+        }
+      }
       VideoStatus(SetInteger(kVTCompressionPropertyKey_MaxKeyFrameInterval, config.key_frame_interval),
           "VideoToolbox rejected MaxKeyFrameInterval", CodecErrorCode::Unsupported);
       frame_window_ = VideoEncoderWindow(config);
@@ -194,12 +213,10 @@ public:
       needs_progress_flush_ = delay == kVTPropertyNotSupportedErr;
       if (!needs_progress_flush_)
         VideoStatus(delay, "VideoToolbox rejected MaxFrameDelayCount", CodecErrorCode::Unsupported);
+      if (config.realtime) Property(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue, true);
       const double rate = double(config.frame_rate_numerator) / config.frame_rate_denominator;
-      auto number = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &rate);
-      if (!number) throw std::bad_alloc();
-      const auto status = VTSessionSetProperty(session_, kVTCompressionPropertyKey_ExpectedFrameRate, number);
-      CFRelease(number);
-      VideoStatus(status, "Cannot configure video frame rate", CodecErrorCode::Unsupported);
+      Property(kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(rate),
+          config.bitrate_mode != VideoBitrateMode::Constant);
       if (config.input.primaries != ColorPrimaries::Unknown)
         Property(kVTCompressionPropertyKey_ColorPrimaries, Primaries(config.input.primaries));
       if (config.input.transfer != ColorTransfer::Unknown)
@@ -211,6 +228,7 @@ public:
         scratch_.resize(std::size_t(config.input.width) * config.input.height * (ten_bit ? 6 : 3) / 2);
     });
   }
+
   CodecResult<SubmitStatus> Submit(const VideoFrame& frame) override {
     return VideoGuard<SubmitStatus>([&] {
       {
@@ -252,6 +270,7 @@ public:
       return SubmitStatus::Accepted;
     });
   }
+
   CodecResult<std::optional<VideoEncoderBackendOutput>> Poll() override {
     std::lock_guard lock(output_mutex_);
     using R = CodecResult<std::optional<VideoEncoderBackendOutput>>;
@@ -260,7 +279,9 @@ public:
     if (finished_ && pending_frames_.empty() && !eos_) { eos_ = true; return R::Success(VideoEncoderEnd{}); }
     return R::Success(std::nullopt);
   }
+
   CodecResult<void> RequestKeyFrame() override { key_requested_ = true; return CodecResult<void>::Success(); }
+
   CodecResult<void> FlushPending() override {
     return VideoGuard<void>([&] {
       if (!needs_progress_flush_) return;
@@ -273,12 +294,14 @@ public:
       VideoStatus(VTCompressionSessionCompleteFrames(session_, kCMTimeInvalid), "Cannot make progress on pending video frames");
     });
   }
+
   CodecResult<SubmitStatus> Finish() override {
     const auto status = VTCompressionSessionCompleteFrames(session_, kCMTimeInvalid);
     if (status) return CodecResult<SubmitStatus>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot drain video compression", std::to_string(status)));
     finished_ = true;
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<void> Close() override {
     OSStatus status = noErr;
     {
@@ -364,23 +387,28 @@ private:
       throw VideoToolboxFailure{Error(CodecErrorCode::Unsupported, std::string("VideoToolbox rejected ") + name, std::to_string(status))};
     }
   }
+
   OSStatus SetInteger(CFStringRef key, std::int32_t value) {
     auto number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &value);
     if (!number) throw std::bad_alloc();
     const auto status = VTSessionSetProperty(session_, key, number); CFRelease(number);
     return status;
   }
+
   static CFStringRef Primaries(ColorPrimaries value) {
     return value == ColorPrimaries::BT709 ? kCVImageBufferColorPrimaries_ITU_R_709_2 :
         value == ColorPrimaries::BT601_525 ? kCVImageBufferColorPrimaries_SMPTE_C : kCVImageBufferColorPrimaries_EBU_3213;
   }
+
   static CFStringRef Transfer(ColorTransfer value) {
     return value == ColorTransfer::BT709 ? kCVImageBufferTransferFunction_ITU_R_709_2 :
         value == ColorTransfer::SRGB ? kCVImageBufferTransferFunction_sRGB : kCVImageBufferTransferFunction_Linear;
   }
+
   static CFStringRef Matrix(ColorMatrix value) {
     return value == ColorMatrix::BT709 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_601_4;
   }
+
   static void Output(void* context, void* source_frame, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
     auto& self = *static_cast<IOSVideoEncoder*>(context);
     PlatformFrameLease completed;
@@ -448,5 +476,6 @@ private:
   bool key_requested_ = false, finished_ = false, eos_ = false, closing_ = false;
 };
 }
+
 std::unique_ptr<VideoEncoderBackend> MakeVideoEncoderBackend() { return std::make_unique<IOSVideoEncoder>(); }
 } // namespace huxerui::media::detail

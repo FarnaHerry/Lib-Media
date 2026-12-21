@@ -26,7 +26,7 @@ Requirement Validate(ContainerFormat format, std::span<const MediaTrack> tracks,
     if (it->descriptions.empty()) Fail(ContainerErrorCode::InvalidArgument, "An output track needs a sample description");
     if (it->descriptions.size() > MaxMp4Descriptions)
       Fail(ContainerErrorCode::LimitExceeded, "Too many output sample descriptions");
-    if (!mp4 && it->descriptions.size() != 1)
+    if (!mp4 && format != ContainerFormat::AnnexB && it->descriptions.size() != 1)
       Fail(ContainerErrorCode::Unsupported, "Output format requires a single sample description per track");
     if (it->timescale == 0) Fail(ContainerErrorCode::InvalidArgument, "Zero output track timescale");
     if (it->seek_preroll && (!it->seek_preroll->timescale || it->seek_preroll->ticks < 0))
@@ -62,9 +62,11 @@ Requirement Validate(ContainerFormat format, std::span<const MediaTrack> tracks,
     case ContainerFormat::WebVtt:
       ValidateSubtitle(tracks, format);
       return Requirement::SequentialWrite;
+    case ContainerFormat::AnnexB:
+      ValidateAnnexB(tracks);
+      return Requirement::SequentialWrite;
     case ContainerFormat::MpegTs:
     case ContainerFormat::Avi:
-    case ContainerFormat::AnnexB:
       Fail(ContainerErrorCode::Unsupported, "This format is available for import");
     case ContainerFormat::Wave:
     case ContainerFormat::Wave64:
@@ -112,8 +114,8 @@ std::unique_ptr<ContainerWriter> OpenWriter(ContainerOutput output, ContainerFor
     case ContainerFormat::Srt:
     case ContainerFormat::WebVtt: return OpenSubtitleWriter(std::move(output), tracks, format);
     case ContainerFormat::MpegTs:
-    case ContainerFormat::Avi:
-    case ContainerFormat::AnnexB: break;
+    case ContainerFormat::Avi: break;
+    case ContainerFormat::AnnexB: return OpenAnnexBWriter(std::move(output), tracks);
     case ContainerFormat::Wave:
     case ContainerFormat::Wave64:
     case ContainerFormat::Rf64: return OpenWaveWriter(std::move(output), format, tracks);

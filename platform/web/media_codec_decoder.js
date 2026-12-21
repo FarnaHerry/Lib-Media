@@ -92,7 +92,8 @@
         ? {codec: config.codec || 'mp4a.40.2', sampleRate: config.rate, numberOfChannels: config.channels,
            ...(description.length ? {description} : {})}
         : {codec: config.codec || 'avc1.' + Array.from(description.slice(1, 4), x => x.toString(16).padStart(2, '0')).join(''),
-           codedWidth: config.width, codedHeight: config.height, ...(description.length ? {description} : {})};
+           codedWidth: config.width, codedHeight: config.height,
+           ...(config.acceleration && {hardwareAcceleration: config.acceleration}), ...(description.length ? {description} : {})};
       Type.isConfigSupported(codecConfig).then(support => {
         if (!state.active) return;
         if (!support.supported) throw new Error('WebCodecs does not support this configuration');

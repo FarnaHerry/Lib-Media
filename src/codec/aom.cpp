@@ -27,7 +27,7 @@ public:
     max_packet_bytes_ = config.max_packet_bytes;
     ten_bit_ = config.input.pixel_format == VideoPixelFormat::P010;
     aom_codec_enc_cfg_t settings{};
-    if (aom_codec_enc_config_default(aom_codec_av1_cx(), &settings, AOM_USAGE_GOOD_QUALITY))
+    if (aom_codec_enc_config_default(aom_codec_av1_cx(), &settings, config.realtime ? AOM_USAGE_REALTIME : AOM_USAGE_GOOD_QUALITY))
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Cannot obtain AV1 encoder settings"));
     settings.g_w = config.input.width;
     settings.g_h = config.input.height;
@@ -36,7 +36,7 @@ public:
     settings.g_lag_in_frames = 0;
     settings.g_bit_depth = ten_bit_ ? AOM_BITS_10 : AOM_BITS_8;
     settings.g_input_bit_depth = settings.g_bit_depth;
-    settings.rc_end_usage = AOM_VBR;
+    settings.rc_end_usage = config.bitrate_mode == VideoBitrateMode::Constant ? AOM_CBR : AOM_VBR;
     settings.rc_target_bitrate = (config.bitrate + 999) / 1000;
     settings.rc_dropframe_thresh = 0;
     settings.kf_max_dist = config.key_frame_interval;
@@ -195,6 +195,7 @@ public:
   CodecResult<std::optional<BackendOutput>> Poll() override {
     return CodecResult<std::optional<BackendOutput>>::Success(std::exchange(output_, std::nullopt));
   }
+
   CodecResult<SubmitStatus> Finish() override {
     using R = CodecResult<SubmitStatus>;
     if (output_) return R::Success(SubmitStatus::WouldBlock);
@@ -205,6 +206,7 @@ public:
     output_ = EndOfStream{};
     return R::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<void> Close() override {
     output_.reset();
     if (std::exchange(opened_, false)) aom_codec_destroy(&codec_);
@@ -262,6 +264,7 @@ private:
 } // namespace
 
 std::unique_ptr<VideoEncoderBackend> MakeAv1EncoderBackend() { return std::make_unique<AomEncoder>(); }
+
 std::unique_ptr<DecoderBackend> MakeAv1DecoderBackend() { return std::make_unique<AomDecoder>(); }
 
 } // namespace huxerui::media::detail

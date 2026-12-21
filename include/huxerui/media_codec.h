@@ -133,6 +133,20 @@ struct AudioDecoderConfig {
   CodecId codec = CodecId::Aac;
 };
 
+/// @brief Preferred video implementation. The adapter can fall back when the preference is unavailable.
+enum class VideoAcceleration {
+  Automatic,      ///< Let the platform choose a compatible implementation.
+  PreferHardware, ///< Favor a hardware codec when the adapter can select one.
+  PreferSoftware  ///< Favor a software codec when the adapter can select one.
+};
+
+/// @brief Rate-control request for compressed video. Probe the complete configuration before encoding.
+enum class VideoBitrateMode {
+  Automatic, ///< Use the backend's default target-rate policy.
+  Variable,  ///< Allow the encoder to distribute bits according to picture complexity.
+  Constant   ///< Request constant bitrate control. Individual packet sizes can still vary.
+};
+
 /// @brief Configuration for decoding video packets to retained frames.
 ///
 /// AVC supports Baseline, Main, and High profiles with at most 16 reference pictures and continuous frame
@@ -141,10 +155,12 @@ struct AudioDecoderConfig {
 /// Proxy, LT, 422, and HQ decode to CPU 4:2:0 or to P210 for ten-bit 4:2:2. ProRes 4444 and 4444 XQ can
 /// also return packed Ayuv16 with full-range alpha. On iOS, supported ProRes 422 configurations decode to CPU 4:2:0.
 /// Probe the concrete configuration for platform support, storage, and pixel layout. A fresh or reset session
-/// requires a marked random-access packet, such as an AVC/HEVC IDR or an independently decodable ProRes frame.
+/// requires a marked random-access packet, such as an AVC IDR, HEVC IDR/CRA/BLA, or independent ProRes frame.
 /// @see VideoDecoder::Create(), VideoDecoder::Probe()
 struct VideoDecoderConfig {
-  /// Decoder configuration of at most 64 KiB. Supply avcC with SPS/PPS for AVC or hvcC with complete VPS/SPS/PPS for HEVC.
+  /// Decoder configuration of at most 64 KiB. Supply avcC for AVC or hvcC for HEVC.
+  /// Missing parameter sets must be supplied by the first marked random-access packet. In that case
+  /// Create() defers platform initialization and Probe() needs a complete configuration to test support.
   /// AVC and HEVC pictures use the configuration's NAL length field size of 1, 2, or 4 bytes.
   /// VP8 leaves this empty. VP9 profile 0 accepts an empty configuration or Matroska/WebM codec feature metadata.
   /// For AV1, supply the AV1CodecConfigurationRecord from av1C or Matroska/WebM CodecPrivate.
@@ -168,13 +184,15 @@ struct VideoDecoderConfig {
   /// Returned platform frames may retain their retired image pool independently of this callback.
   std::function<void(CodecResult<void>)> cleanup_completed;
   /// Coding of the supplied configuration and packets. Supports H264, Hevc, Vp8, Vp9, Av1, and ProRes.
-  /// QueryCapabilities() describes H.264. Use Probe() to check other concrete configurations.
+  /// QueryCapabilities(codec, ...) lists candidates. Probe() tests a concrete configuration.
   CodecId codec = CodecId::H264;
   /// Selects the returned frame storage. Platform storage requires a compatible codec on macOS, iOS, Android,
   /// Windows, or Web. On Web, create, use, and release a platform decoder and its frames on the browser main thread.
   VideoStorage output_storage = VideoStorage::Cpu;
   /// MOV sample entry from the ProRes track's description. An empty entry selects standard 422 (apcn).
   std::string prores_sample_entry;
+  /// Implementation preference. Pixel layout, storage, and stream support take precedence.
+  VideoAcceleration acceleration = VideoAcceleration::Automatic;
 };
 
 /// @brief H.264 profiles described by the video codec APIs.
@@ -283,13 +301,13 @@ struct AudioDecoderCapabilities {
   CodecAudioLimits platform_limits;
 };
 
-/// @brief Discovery snapshot for the current AAC-LC encoder adapter.
+/// @brief Audio encoder discovery snapshot. The default query describes AAC-LC.
 ///
 /// Support has the evidence and combination semantics of AudioDecoderCapabilities. Query success can report
 /// Unsupported availability; a failed result instead means the discovery operation itself failed.
 /// @see AudioEncoder::QueryCapabilities(), AudioEncoder::Probe(), CodecSupport
 struct AudioEncoderCapabilities {
-  /// Discovery of a suitable AAC-LC encoder component.
+  /// Discovery of a suitable encoder component.
   CodecSupport availability = CodecSupport::Unknown;
   /// Hardware acceleration availability, when reliably known; not a later session's implementation identity.
   CodecSupport hardware_acceleration = CodecSupport::Unknown;
@@ -309,10 +327,10 @@ struct AudioEncoderCapabilities {
   CodecAudioLimits platform_limits;
 };
 
-/// @brief Discovery snapshot for the current progressive eight-bit 4:2:0 H.264 decoder adapter.
+/// @brief Video decoder discovery snapshot. The default query describes H.264.
 /// @see VideoDecoder::QueryCapabilities(), VideoDecoder::Probe(), AudioDecoderCapabilities
 struct VideoDecoderCapabilities {
-  /// Discovery of a suitable H.264 decoder component.
+  /// Discovery of a suitable decoder component.
   CodecSupport availability = CodecSupport::Unknown;
   /// Hardware acceleration availability, when reliably known; not a later session's implementation identity.
   CodecSupport hardware_acceleration = CodecSupport::Unknown;
@@ -320,7 +338,7 @@ struct VideoDecoderCapabilities {
   std::string diagnostic;
   /// Candidate CPU output layouts. Actual output negotiation remains part of decoding.
   std::vector<CodecCapability<VideoPixelFormat>> pixel_formats;
-  /// Candidate stream profiles, subject to coded bounds and valid initialization data.
+  /// H.264 profile candidates. Empty for other codecs.
   std::vector<CodecCapability<H264Profile>> profiles;
   /// Fixed coded-picture bounds imposed by this library.
   CodecVideoLimits library_limits;
@@ -348,10 +366,10 @@ struct H264EncoderProfileCapabilities {
   std::optional<std::uint32_t> maximum_b_frames;
 };
 
-/// @brief Discovery snapshot for the current CPU H.264 encoder adapter.
+/// @brief Video encoder discovery snapshot. The default query describes CPU H.264.
 /// @see VideoEncoder::QueryCapabilities(), VideoEncoder::Probe(), AudioDecoderCapabilities
 struct VideoEncoderCapabilities {
-  /// Discovery of a suitable H.264 encoder component.
+  /// Discovery of a suitable encoder component.
   CodecSupport availability = CodecSupport::Unknown;
   /// Hardware acceleration availability, when reliably known; not a later session's implementation identity.
   CodecSupport hardware_acceleration = CodecSupport::Unknown;
@@ -359,7 +377,7 @@ struct VideoEncoderCapabilities {
   std::string diagnostic;
   /// Candidate CPU input layouts. Layout conversion does not change the configured color values.
   std::vector<CodecCapability<VideoPixelFormat>> pixel_formats;
-  /// Candidate profiles and their separate B-picture policies.
+  /// H.264 profiles and their B-picture policies. Empty for other codecs.
   std::vector<H264EncoderProfileCapabilities> profiles;
   /// Fixed input-picture, rate, and bitrate bounds imposed by this library.
   CodecVideoLimits library_limits;
@@ -420,13 +438,24 @@ struct VideoEncoderConfig {
   /// ProRes MOV sample entry. Use apco, apcs, apcn, or apch for 422, and ap4h or ap4x for 4444.
   /// An empty entry selects standard 422 (apcn). Leave empty for the other codecs.
   std::string prores_sample_entry;
+  /// Rate control for H.264, HEVC, or AV1. Unsupported explicit modes fail with Unsupported.
+  VideoBitrateMode bitrate_mode = VideoBitrateMode::Automatic;
+  /// Optional peak rate in bits per second, at least bitrate and at most INT32_MAX.
+  /// Applies to variable or automatic rate control over the encoder's rate-control window.
+  /// It does not limit individual packets. Unsupported peak controls fail with Unsupported.
+  std::optional<std::uint32_t> peak_bitrate;
+  /// Favor timely encoding over compression efficiency where supported. The session still requires
+  /// one output picture per accepted input and reports a dropped picture as an error.
+  bool realtime = false;
+  /// Implementation preference. Storage, format support, and pixel fidelity take precedence.
+  VideoAcceleration acceleration = VideoAcceleration::Automatic;
 };
 
 /// @brief Video configuration emitted before its dependent access units.
 ///
 /// Coded bounds may include padding beyond visible. Use these bounds when configuring VideoDecoder.
 /// For H.264 and HEVC the configuration record carries the stream profile, bit depth, and any color signaling.
-/// H.264 encoding validates any explicitly requested color signaling against the emitted configuration.
+/// H.264 and HEVC validate requested SDR color signaling against the emitted configuration.
 /// Initialization data carries the platform-selected level; there is no separate level request in this API.
 /// @see VideoEncodeOutput, VideoDecoderConfig
 struct VideoEncodeFormat {
@@ -462,7 +491,7 @@ struct AudioEncoderConfig {
   /// the endpoints. Every submitted frame must match this format.
   AudioFormat input;
   /// Target bits per second for AAC-LC, or a supported MPEG-1 Layer III CBR bitrate for MP3.
-  /// Defaults to 128000. FLAC ignores this value.
+  /// Defaults to 128000. AAC encoders may negotiate a different bitrate. FLAC ignores this value.
   std::uint32_t bitrate = 128000;
   /// Bounds on copied PCM and compressed output. Input needs one slot and one sample frame of bytes.
   /// Output needs at least 16 slots and 1 MiB. Each pending packet reserves 64 KiB before platform work,
@@ -567,7 +596,7 @@ using AudioEncodeOutput = std::variant<AudioEncodeFormat, EncodedPacket, AudioEn
 /// @see VideoEncoder::TryRead(), VideoEncodeFormat
 using VideoEncodeOutput = std::variant<VideoEncodeFormat, EncodedPacket, EndOfStream>;
 
-/// @brief Move-only AAC-LC, ALAC, Opus, FLAC, or MP3 decoder with bounded queues and retained PCM output.
+/// @brief Move-only AAC-LC, ALAC, Opus, Vorbis, FLAC, or MP3 decoder with bounded queues and retained PCM output.
 ///
 /// The returned handle owns the session. On desktop and mobile platforms, queue and control calls may run concurrently on a live
 /// handle. On Web, use the JavaScript event loop that created the session. Move or destroy a handle only after its
@@ -584,7 +613,7 @@ using VideoEncodeOutput = std::variant<VideoEncodeFormat, EncodedPacket, EndOfSt
 class AudioDecoder final {
 public:
   /// @brief Validates the configuration and schedules platform initialization.
-  /// @param config AAC setup data, PCM format, queue limits, and optional callbacks, copied for the session.
+  /// @param config Codec setup data, PCM format, queue limits, and optional callbacks, copied for the session.
   /// @return An owning decoder handle on success. Initialization may still be pending, in which case TrySubmit()
   /// returns WouldBlock. A synchronous Failure returns a CodecError and schedules no callbacks.
   /// @see Probe(), TryRead(), AudioDecoderConfig::wakeup
@@ -611,16 +640,18 @@ public:
   static void QueryCapabilities(std::function<void(CodecResult<AudioDecoderCapabilities>)> completion);
 
   /// @brief Checks for a decoder using a representative configuration of the requested audio codec.
-  /// @param codec Aac, Opus, Flac, or Mp3. Aac uses the platform discovery query above.
+  /// @param codec Aac, Opus, Vorbis, Alac, Flac, or Mp3. Ac3, Eac3, and Dts report Unsupported.
   /// @param completion Optional callback with the delivery and lifetime contract of the AAC query above.
   /// A rejected reference configuration leaves availability unknown. Use Probe() for the actual stream and PCM format.
   static void QueryCapabilities(CodecId codec, std::function<void(CodecResult<AudioDecoderCapabilities>)> completion);
 
   /// @brief Transfers ownership of the session and its callbacks. The source handle then behaves as closed.
   AudioDecoder(AudioDecoder&&) noexcept;
+
   /// @brief Retires the destination's previous session and takes ownership of the source session.
   /// @return This handle. The source handle of a transfer then behaves as closed.
   AudioDecoder& operator=(AudioDecoder&&) noexcept;
+
   AudioDecoder(const AudioDecoder&) = delete;
   AudioDecoder& operator=(const AudioDecoder&) = delete;
 
@@ -630,7 +661,7 @@ public:
   /// @brief Queues one complete audio access unit without waiting for platform decoding.
   /// @param packet Complete access unit with a nonempty payload and valid timing. Submit packets in decode order
   /// with nondecreasing PTS and keep the bytes unchanged until the call returns.
-  /// @return Accepted after copying the packet. WouldBlock leaves it unconsumed while startup or reset is pending
+  /// @return Accepted after consuming the packet. WouldBlock leaves it unconsumed while startup or reset is pending
   /// or input capacity is exhausted. Failure reports packet rejection, InvalidState while draining or ended,
   /// Closed after retirement or on a moved-from handle, or the recorded operational error after fatal failure.
   /// A packet rejected by synchronous validation leaves the decoder available for valid input.
@@ -686,6 +717,7 @@ public:
   /// codec work before unloading the module or terminating its worker.
   /// @see AudioDecoderConfig::cleanup_completed
   void Close() noexcept;
+
 private:
   explicit AudioDecoder(std::shared_ptr<detail::DecoderState<AudioDecodeOutput>> state);
   std::shared_ptr<detail::DecoderState<AudioDecodeOutput>> state_;
@@ -721,11 +753,18 @@ public:
   /// @see VideoDecoderCapabilities, Probe(), AudioDecoder::QueryCapabilities()
   static void QueryCapabilities(std::function<void(CodecResult<VideoDecoderCapabilities>)> completion);
 
+  /// @brief Discovers candidates for a selected codec. Unknown entries require a concrete Probe().
+  /// @param codec H264 (default), Hevc, Vp8, Vp9, Av1, or ProRes. Video profiles describe H.264 only.
+  /// @param completion Asynchronous callback with the same lifetime and threading rules as QueryCapabilities().
+  static void QueryCapabilities(CodecId codec, std::function<void(CodecResult<VideoDecoderCapabilities>)> completion);
+
   /// @brief Transfers ownership of the session and its callbacks. The source handle then behaves as closed.
   VideoDecoder(VideoDecoder&&) noexcept;
+
   /// @brief Retires the destination's previous session and takes ownership of the source session.
   /// @return This handle. The source handle of a transfer then behaves as closed.
   VideoDecoder& operator=(VideoDecoder&&) noexcept;
+
   VideoDecoder(const VideoDecoder&) = delete;
   VideoDecoder& operator=(const VideoDecoder&) = delete;
 
@@ -739,8 +778,11 @@ public:
   /// in-band sequence header before its first frame, a displayed key frame.
   /// ProRes uses one complete frame, including the frame header, per packet.
   /// The first packet after creation or reset must be a random-access packet and set key_frame.
+  /// AVC/HEVC parameter sets may repeat in packets. Changes require a marked random-access picture
+  /// within the configured bounds. The decoder drains preceding pictures before applying a change.
+  /// At HEVC CRA or BLA startup, non-decodable RASL packets are accepted without producing frames.
   /// Keep bytes unchanged until return.
-  /// @return Accepted after copying the packet. WouldBlock leaves it unconsumed while startup or reset is pending
+  /// @return Accepted after consuming the packet. WouldBlock leaves it unconsumed while startup or reset is pending
   /// or input capacity is exhausted. Failure reports packet rejection, InvalidState while draining or ended,
   /// Closed after retirement or on a moved-from handle, or the recorded operational error after fatal failure.
   /// @see EncodedPacket, SubmitStatus, AudioDecoder::TrySubmit()
@@ -777,6 +819,7 @@ public:
   /// release and callback quiescence through cleanup_completed. Previously returned CPU frames remain readable.
   /// @see VideoDecoderConfig::cleanup_completed, AudioDecoder::Close()
   void Close() noexcept;
+
 private:
   explicit VideoDecoder(std::shared_ptr<detail::DecoderState<VideoDecodeOutput>> state);
   std::shared_ptr<detail::DecoderState<VideoDecodeOutput>> state_;
@@ -826,11 +869,18 @@ public:
   /// @see AudioEncoderCapabilities, Probe(), AudioDecoder::QueryCapabilities()
   static void QueryCapabilities(std::function<void(CodecResult<AudioEncoderCapabilities>)> completion);
 
+  /// @brief Discovers candidates for a selected codec. Unknown entries require a concrete Probe().
+  /// @param codec Aac (default), Flac, or Mp3. Missing optional encoders report Unsupported.
+  /// @param completion Asynchronous callback with the same lifetime and threading rules as QueryCapabilities().
+  static void QueryCapabilities(CodecId codec, std::function<void(CodecResult<AudioEncoderCapabilities>)> completion);
+
   /// @brief Transfers ownership of the session and its callbacks. The source handle then behaves as closed.
   AudioEncoder(AudioEncoder&&) noexcept;
+
   /// @brief Retires the destination's previous session and takes ownership of the source session.
   /// @return This handle. The source handle of a transfer then behaves as closed.
   AudioEncoder& operator=(AudioEncoder&&) noexcept;
+
   AudioEncoder(const AudioEncoder&) = delete;
   AudioEncoder& operator=(const AudioEncoder&) = delete;
 
@@ -897,6 +947,7 @@ public:
   /// Allow the final callback to return and fence all codec work before unloading the module or terminating its worker.
   /// @see AudioEncoderConfig::cleanup_completed
   void Close() noexcept;
+
 private:
   explicit AudioEncoder(std::shared_ptr<detail::AudioEncoderState> state);
   std::shared_ptr<detail::AudioEncoderState> state_;
@@ -945,11 +996,18 @@ public:
   /// @see VideoEncoderCapabilities, Probe(), AudioDecoder::QueryCapabilities()
   static void QueryCapabilities(std::function<void(CodecResult<VideoEncoderCapabilities>)> completion);
 
+  /// @brief Discovers candidates for a selected codec. Unknown entries require a concrete Probe().
+  /// @param codec H264 (default), Hevc, Av1, or ProRes. Video profiles describe H.264 only.
+  /// @param completion Asynchronous callback with the same lifetime and threading rules as QueryCapabilities().
+  static void QueryCapabilities(CodecId codec, std::function<void(CodecResult<VideoEncoderCapabilities>)> completion);
+
   /// @brief Transfers ownership of the session and its callbacks. The source handle then behaves as closed.
   VideoEncoder(VideoEncoder&&) noexcept;
+
   /// @brief Retires the destination's previous session and takes ownership of the source session.
   /// @return This handle. The source handle then behaves as closed.
   VideoEncoder& operator=(VideoEncoder&&) noexcept;
+
   VideoEncoder(const VideoEncoder&) = delete;
   VideoEncoder& operator=(const VideoEncoder&) = delete;
 
@@ -1026,6 +1084,7 @@ public:
   /// Allow the final callback to return and fence all codec work before unloading the module or terminating its worker.
   /// @see VideoEncoderConfig::cleanup_completed
   void Close() noexcept;
+
 private:
   explicit VideoEncoder(std::shared_ptr<detail::VideoEncoderState> state);
   std::shared_ptr<detail::VideoEncoderState> state_;

@@ -178,6 +178,7 @@ public:
   }
 
   bool SupportsPacketTrim() const override { return true; }
+
   bool SupportsMatroskaPacketAttributes() const override { return !webm_; }
 
   std::optional<std::uint32_t> Write(std::uint32_t index, const ContainerPacket& packet) override {
@@ -236,7 +237,7 @@ public:
     bool independent = track.kind != TrackKind::Video && !state.vorbis;
     // VPx uses the caller's sync flag. AVC, HEVC, and AV1 can derive it from the packet.
     if (description.codec == CodecId::H264) independent = AvcIdr(data, state.nal_length, BadArgument);
-    if (description.codec == CodecId::Hevc) independent = HevcIdr(data, state.nal_length, false, BadArgument);
+    if (description.codec == CodecId::Hevc) independent = HevcRandomAccess(data, state.nal_length, false, BadArgument);
     if (description.codec == CodecId::Av1) {
       independent = Av1Sync(data, BadArgument);
       if (packet.sync_sample == true && !independent) Fail(BadArgument, "AV1 sync Block has no random-access key frame");

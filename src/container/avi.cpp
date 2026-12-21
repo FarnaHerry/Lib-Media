@@ -45,8 +45,8 @@ public:
     }
     for (auto& stream : streams_) {
       if (stream.video) {
-        if (stream.video->Description().codec == CodecId::Unknown) Fail(Invalid, "AVI video has no picture");
-        stream.track.descriptions = {stream.video->Description()};
+        if (stream.video->Descriptions().empty()) Fail(Invalid, "AVI video has no picture");
+        stream.track.descriptions = stream.video->Descriptions();
       }
       tracks.push_back(std::move(stream.track));
     }

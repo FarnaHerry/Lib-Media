@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 #if defined(__ANDROID__)
 struct AMediaCodec;
@@ -60,9 +61,37 @@ inline constexpr std::span<const AndroidAvcLevel> AndroidAvcLevelCandidates(cons
     return picture <= level.macroblocks_per_picture &&
         longest_side * longest_side <= 8 * level.macroblocks_per_picture &&
         picture * config.frame_rate_numerator <= std::uint64_t(level.macroblocks_per_second) * config.frame_rate_denominator &&
-        config.bitrate <= level.bitrate_kbps * bitrate_scale;
+        config.peak_bitrate.value_or(config.bitrate) <= level.bitrate_kbps * bitrate_scale;
   });
   return {first, android_avc_levels.end()};
+}
+
+// HEVC Annex A limits for Main/Main10. Android interleaves Main and High tier flags by level.
+inline std::vector<std::int32_t> AndroidVideoLevels(const VideoEncoderConfig& config) {
+  std::vector<std::int32_t> result;
+  if (config.codec == CodecId::H264) {
+    for (const auto& level : AndroidAvcLevelCandidates(config)) result.push_back(level.value);
+    return result;
+  }
+  struct Level { std::uint32_t picture, rate, main_kbps, high_kbps; };
+  constexpr Level levels[]{
+      {36864, 552960, 128}, {122880, 3686400, 1500}, {245760, 7372800, 3000},
+      {552960, 16588800, 6000}, {983040, 33177600, 10000},
+      {2228224, 66846720, 12000, 30000}, {2228224, 133693440, 20000, 50000},
+      {8912896, 267386880, 25000, 100000}, {8912896, 534773760, 40000, 160000},
+      {8912896, 1069547520, 60000, 240000}, {35651584, 1069547520, 60000, 240000},
+      {35651584, 2139095040, 120000, 480000}, {35651584, 4278190080u, 240000, 800000}};
+  const auto picture = std::uint64_t(config.input.width) * config.input.height;
+  const std::uint64_t edge = std::max(config.input.width, config.input.height);
+  const auto bitrate = config.peak_bitrate.value_or(config.bitrate);
+  for (unsigned i = 0; i < std::size(levels); ++i) {
+    const auto& level = levels[i];
+    if (picture > level.picture || edge * edge > 8u * level.picture ||
+        picture * config.frame_rate_numerator > std::uint64_t(level.rate) * config.frame_rate_denominator) continue;
+    if (bitrate <= level.main_kbps * 1000u) result.push_back(1 << (2 * i));
+    if (bitrate <= level.high_kbps * 1000u) result.push_back(2 << (2 * i));
+  }
+  return result;
 }
 
 } // namespace huxerui::media::detail

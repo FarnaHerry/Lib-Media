@@ -19,11 +19,14 @@ namespace {
 CodecError AppleError(OSStatus status, const char* operation) {
   return Error(CodecErrorCode::PlatformFailure, operation, std::to_string(status));
 }
+
 MediaTimestamp Timestamp(CMTime time) { return {time.value, static_cast<std::uint32_t>(time.timescale)}; }
+
 CMTime Timestamp(MediaTimestamp time) {
   const auto scaled = time.Rescale(1000000).value();
   return CMTimeMake(scaled.ticks, 1000000);
 }
+
 UInt32 LosslessSourceFlags(unsigned bits) {
   return bits <= 16 ? kAppleLosslessFormatFlag_16BitSourceData :
       bits <= 20 ? kAppleLosslessFormatFlag_20BitSourceData :
@@ -34,6 +37,7 @@ struct PixelMapping {
   std::optional<CodecError>* failure;
   bool locked = false;
   PixelMapping(CVPixelBufferRef value, std::optional<CodecError>* error) : image(value), failure(error) { CVPixelBufferRetain(image); }
+
   ~PixelMapping() {
     if (locked) {
       const auto status = CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
@@ -183,6 +187,11 @@ public:
       (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
       (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}
     } : @{(id)kCVPixelBufferPixelFormatTypeKey: @(pixel_type)};
+    if (@available(macOS 10.9, iOS 17.0, *)) {
+      if (!specification && video.acceleration != VideoAcceleration::Automatic)
+        specification = @{(__bridge NSString*)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:
+            @(video.acceleration == VideoAcceleration::PreferHardware)};
+    }
     VTDecompressionOutputCallbackRecord callback{Output, this};
     status = VTDecompressionSessionCreate(kCFAllocatorDefault, description_, (__bridge CFDictionaryRef)specification,
         (__bridge CFDictionaryRef)attributes, &callback, &video_);
@@ -193,6 +202,7 @@ public:
     if (status) return CodecResult<void>::Failure(AppleError(status, "VTDecompressionSessionCreate failed"));
     return CodecResult<void>::Success();
   }
+
   CodecResult<SubmitStatus> Submit(const EncodedPacket& packet) override {
     if (audio_) {
       if (!audio_packets_.empty()) return CodecResult<SubmitStatus>::Success(SubmitStatus::WouldBlock);
@@ -230,6 +240,7 @@ public:
       return CodecResult<SubmitStatus>::Failure(Error(CodecErrorCode::InvalidData, "VideoToolbox dropped a frame"));
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<std::optional<BackendOutput>> Poll() override {
     using R = CodecResult<std::optional<BackendOutput>>;
     if (audio_) {
@@ -247,6 +258,7 @@ public:
     if (finished_ && !eos_) { eos_ = true; return R::Success(BackendOutput{EndOfStream{}}); }
     return R::Success(std::nullopt);
   }
+
   CodecResult<SubmitStatus> Finish() override {
     finished_ = true;
     if (video_) {
@@ -256,6 +268,7 @@ public:
     }
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<void> Close() override {
     std::optional<CodecError> error;
     if (video_) {
@@ -297,6 +310,7 @@ private:
     if (descriptions) *descriptions = &self.packet_description_;
     return noErr;
   }
+
   CodecResult<std::optional<BackendOutput>> ReadAudio() {
     using R = CodecResult<std::optional<BackendOutput>>;
     if (eos_) return R::Success(std::nullopt);
@@ -343,6 +357,7 @@ private:
     }
     return R::Success(std::nullopt);
   }
+
   static void Output(void* context, void* hidden, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image,
       CMTime pts, CMTime duration) {
     auto& self = *static_cast<MacOSDecoder*>(context);
@@ -461,5 +476,6 @@ private:
   bool finished_ = false, eos_ = false;
 };
 } // namespace
+
 std::unique_ptr<DecoderBackend> MakeDecoderBackend() { return std::make_unique<MacOSDecoder>(); }
 } // namespace huxerui::media::detail

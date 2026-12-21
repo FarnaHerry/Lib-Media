@@ -770,15 +770,15 @@ private:
         ? SeekPoint::Kind::SyncMarked : SeekPoint::Kind::Independent;
     const bool avc = description.codec == CodecId::H264;
     const bool hvc1 = description.codec == CodecId::Hevc && description.sample_entry == "hvc1";
-    if ((avc || hvc1) && input.Random()) {
+    if (((avc && description.sample_entry != "avc3") || hvc1) && input.Random()) {
       // Inspect the sync sample without changing the session's observable read position.
       const auto previous = input.Position();
       input.Seek(sample.offset);
       try {
         const auto bytes = input.ReadBytes(sample.size);
         const auto length = (Number<std::uint8_t>(description.initialization_data, avc ? 4 : 21) & 3) + 1;
-        const bool idr = avc ? AvcIdr(bytes, length, Invalid) : HevcIdr(bytes, length, true, Invalid);
-        if (idr) kind = SeekPoint::Kind::Independent;
+        const bool independent = avc ? AvcIdr(bytes, length, Invalid) : HevcRandomAccess(bytes, length, true, Invalid);
+        if (independent) kind = SeekPoint::Kind::Independent;
       } catch (...) {
         input.Seek(previous);
         throw;
@@ -975,10 +975,11 @@ private:
       const auto extensions = entry.bytes.subspan(78);
       const bool mov_visual = format == ContainerFormat::Mov;
       ByteView config;
-      if (entry.tag == Tag("avc1")) {
+      if (entry.tag == Tag("avc1") || entry.tag == Tag("avc3")) {
+        if (entry.tag == Tag("avc3")) track.sample_entry = "avc3";
         track.codec = CodecId::H264;
         config = Child(extensions, "avcC", true, mov_visual);
-        const auto avc = ParseAvc(config);
+        const auto avc = ParseAvc(config, entry.tag == Tag("avc3"));
         if (!avc.Succeeded()) Fail(Unsupported, avc.Error().message);
       } else if (entry.tag == Tag("hvc1") || entry.tag == Tag("hev1")) {
         track.codec = CodecId::Hevc;

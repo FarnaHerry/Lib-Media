@@ -8,6 +8,7 @@ template<class T> std::vector<CodecCapability<T>> Candidates(std::initializer_li
   for (auto value : values) result.push_back({value, CodecSupport::Unknown});
   return result;
 }
+
 template<class T> void AudioCandidates(T& result, bool encoding) {
   result.sample_formats = encoding ? Candidates({AudioSampleFormat::S16}) :
       Candidates({AudioSampleFormat::S16, AudioSampleFormat::F32});
@@ -23,10 +24,10 @@ template<class T> void AudioCandidates(T& result, bool encoding) {
 struct QueryState : std::enable_shared_from_this<QueryState> {
   CapabilityKind kind;
   CapabilityCompletion completion;
+  CapabilitiesQuery query;
 #ifdef __EMSCRIPTEN__
   unsigned id = 0;
 #else
-  CapabilitiesQuery query;
   std::shared_ptr<MediaWorker> worker;
 #endif
   void Schedule(unsigned delay = 0) {
@@ -37,6 +38,7 @@ struct QueryState : std::enable_shared_from_this<QueryState> {
     worker->Schedule(delay);
 #endif
   }
+
   void Complete(CapabilityResult result) {
     auto callback = [completion = std::move(completion), result = std::move(result)]() mutable {
       if (completion) completion(std::move(result));
@@ -48,15 +50,18 @@ struct QueryState : std::enable_shared_from_this<QueryState> {
     worker->Finish(std::move(callback));
 #endif
   }
+
   void Run() {
     std::optional<CapabilityResult> result;
     try {
 #ifdef __EMSCRIPTEN__
-      if (!id) id = StartCapabilitiesQuery(kind);
-      result = PollCapabilitiesQuery(id, kind);
-      if (!result) { Schedule(2); return; }
+      if (!query) {
+        if (!id) id = StartCapabilitiesQuery(kind);
+        result = PollCapabilitiesQuery(id, kind);
+        if (!result) { Schedule(2); return; }
+      } else result = query(kind);
 #else
-      result = query(kind);
+      result = query ? query(kind) : QueryPlatformCapabilities(kind);
 #endif
     } catch (const std::bad_alloc&) {
       result = CapabilityResult::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot allocate codec capability snapshot"));
@@ -73,6 +78,7 @@ struct QueryState : std::enable_shared_from_this<QueryState> {
   }
 };
 }
+
 CapabilitySnapshot DefaultCapabilities(CapabilityKind kind) {
   if (kind == CapabilityKind::AudioDecoder) {
     AudioDecoderCapabilities result;
@@ -107,6 +113,7 @@ CapabilitySnapshot DefaultCapabilities(CapabilityKind kind) {
   result.library_limits.bitrate = CodecUIntRange{1, INT32_MAX, 1};
   return result;
 }
+
 void SetUnavailable(CapabilitySnapshot& snapshot, std::string diagnostic) {
   std::visit([&](auto& value) {
     value.availability = value.hardware_acceleration = CodecSupport::Unsupported;
@@ -127,6 +134,7 @@ void SetUnavailable(CapabilitySnapshot& snapshot, std::string diagnostic) {
     }
   }, snapshot);
 }
+
 CodecResult<AudioDecoderCapabilities> ApplyAudioDecoderProbe(
     AudioDecoderCapabilities snapshot, std::uint32_t sample_rate, CodecResult<void> result) {
   using R = CodecResult<AudioDecoderCapabilities>;
@@ -142,15 +150,12 @@ CodecResult<AudioDecoderCapabilities> ApplyAudioDecoderProbe(
   }
   return R::Success(std::move(snapshot));
 }
-#ifdef __EMSCRIPTEN__
-void RunCapabilitiesQuery(CapabilityKind kind, CapabilityCompletion completion) {
-#else
+
 void RunCapabilitiesQuery(CapabilityKind kind, CapabilityCompletion completion, CapabilitiesQuery query) {
-#endif
   auto state = std::make_shared<QueryState>();
   state->kind = kind; state->completion = std::move(completion);
-#ifndef __EMSCRIPTEN__
   state->query = std::move(query);
+#ifndef __EMSCRIPTEN__
   state->worker = MediaWorker::Start([state](bool) { state->Run(); });
 #endif
   state->Schedule();

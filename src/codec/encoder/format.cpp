@@ -1,5 +1,6 @@
 #include "format.h"
 #include "../hevc.h"
+#include "../nal.h"
 #include "../av1.h"
 #include "container/container_io.h"
 #include "format/platform_video_storage.h"
@@ -56,11 +57,13 @@ CodecResult<void> ValidateAudioEncoderConfig(const AudioEncoderConfig& config) {
     return R::Failure(Error(CodecErrorCode::Unsupported, "AAC encoding requires interleaved S16 mono/stereo at 44100 or 48000 Hz"));
   return R::Success();
 }
+
 AudioEncodeFormat DescribeAac(const AudioEncoderConfig& config) {
   const auto index = config.input.sample_rate == 48000 ? 3u : 4u;
   const auto asc = (2u << 11) | (index << 7) | (config.input.ChannelCount() << 3);
   return {config.input.sample_rate, config.input.channel_layout, {std::byte(asc >> 8), std::byte(asc & 255)}};
 }
+
 CodecResult<void> ValidateAudioEncodeFormat(const AudioEncodeFormat& format, const AudioEncoderConfig& config) {
   using R = CodecResult<void>;
   if (format.codec == config.codec && format.sample_rate == config.input.sample_rate &&
@@ -84,6 +87,7 @@ CodecResult<void> ValidateAudioEncodeFormat(const AudioEncodeFormat& format, con
   }
   return R::Failure(Error(CodecErrorCode::Unsupported, "Encoder returned an unexpected audio stream format"));
 }
+
 CodecResult<AudioEncodeFormat> ReadAudioEncodeFormat(std::span<const std::byte> description, const AudioEncoderConfig& config) {
   using R = CodecResult<AudioEncodeFormat>;
   // Some platform encoders append an explicit SBR-absent sync extension to the LC base description.
@@ -97,6 +101,7 @@ CodecResult<AudioEncodeFormat> ReadAudioEncodeFormat(std::span<const std::byte> 
 namespace {
 struct VideoSyntaxFailure { CodecError error; };
 void VideoInvalid(const char* text) { throw VideoSyntaxFailure{Error(CodecErrorCode::InvalidData, text)}; }
+
 void VideoUnsupported(const char* text) { throw VideoSyntaxFailure{Error(CodecErrorCode::Unsupported, text)}; }
 class VideoBits {
 public:
@@ -109,6 +114,7 @@ public:
       zeros = value == 0 ? zeros + 1 : 0;
     }
   }
+
   unsigned Read(unsigned count) {
     if (count > 32 || count > bytes_.size() * 8 - position_) VideoInvalid("Truncated H.264 encoder syntax");
     unsigned result = 0;
@@ -116,13 +122,17 @@ public:
       result = (result << 1) | ((bytes_[position_ / 8] >> (7 - position_ % 8)) & 1);
     return result;
   }
+
   unsigned Unsigned() {
     unsigned zeros = 0;
     while (!Read(1)) if (++zeros > 30) VideoInvalid("H.264 encoder syntax exceeds integer bounds");
     return ((1u << zeros) - 1) + Read(zeros);
   }
+
   int Signed() { const auto value = Unsigned(); return value & 1 ? int((value + 1) / 2) : -int(value / 2); }
+
   std::size_t Position() const { return position_; }
+
   Bytes ReplaceBits(std::byte header, std::size_t first, std::initializer_list<std::pair<unsigned, unsigned>> fields) {
     if (bytes_.empty() || bytes_.back() == 0) VideoInvalid("Invalid H.264 SPS trailing bits");
     const auto end = bytes_.size() * 8 - std::countr_zero(unsigned(bytes_.back()));
@@ -203,6 +213,7 @@ std::vector<std::span<const std::byte>> VideoNals(std::span<const std::byte> byt
   if (result.empty()) VideoInvalid("Empty video encoder data");
   return result;
 }
+
 unsigned VideoProfileId(H264Profile profile) {
   switch (profile) {
   case H264Profile::Baseline: return 66;
@@ -211,6 +222,7 @@ unsigned VideoProfileId(H264Profile profile) {
   }
   return 0;
 }
+
 VideoEncodeFormat VideoGeometry(std::span<const std::byte> sps, const VideoEncoderConfig& config, Bytes* completed = nullptr) {
   if (sps.size() > 65535) VideoInvalid("H.264 SPS exceeds its configuration bound");
   VideoBits bits(sps);
@@ -321,7 +333,18 @@ VideoEncodeFormat DescribeHevc(std::span<const std::byte> description, const Vid
   const unsigned depth = config.input.pixel_format == VideoPixelFormat::P010 ? 10 : 8;
   const unsigned profile = depth == 10 ? 2 : 1;
   for (const auto nal : sets[1]) {
-    const auto sps = ReadHevcSequence(nal);
+    const auto& input = config.input;
+    const bool check_color = input.range != ColorRange::Unknown || input.primaries != ColorPrimaries::Unknown ||
+        input.transfer != ColorTransfer::Unknown || input.matrix != ColorMatrix::Unknown;
+    const auto sps = ReadHevcSequence(nal, check_color);
+    if ((input.primaries != ColorPrimaries::Unknown && sps.primaries !=
+            (input.primaries == ColorPrimaries::BT709 ? 1u : input.primaries == ColorPrimaries::BT601_525 ? 6u : 5u)) ||
+        (input.transfer != ColorTransfer::Unknown && sps.transfer !=
+            (input.transfer == ColorTransfer::BT709 ? 1u : input.transfer == ColorTransfer::SRGB ? 13u : 8u)) ||
+        (input.matrix == ColorMatrix::BT709 && sps.matrix != 1) ||
+        (input.matrix == ColorMatrix::BT601 && sps.matrix != 5 && sps.matrix != 6) ||
+        (input.range != ColorRange::Unknown && sps.full_range != (input.range == ColorRange::Full)))
+      VideoUnsupported("HEVC encoder did not preserve requested color signaling");
     const auto profile_id = std::to_integer<unsigned>(sps.profile[0]);
     const bool compatible = (std::to_integer<unsigned>(sps.profile[1]) & (128u >> profile)) != 0;
     if ((profile_id & 192) || ((profile_id & 31) != profile && !compatible) ||
@@ -333,25 +356,14 @@ VideoEncodeFormat DescribeHevc(std::span<const std::byte> description, const Vid
         sps.temporal_layers != sequence.temporal_layers || sps.temporal_id_nested != sequence.temporal_id_nested)
       VideoUnsupported("HEVC parameter sets changed the requested picture geometry or stream constraints");
   }
-  Bytes data{std::byte{1}};
-  data.insert(data.end(), sequence.profile.begin(), sequence.profile.end());
-  data.insert(data.end(), {std::byte{0xf0}, std::byte{0}, std::byte{0xfc}, std::byte(0xfc | sequence.chroma_format),
-      std::byte(0xf8 | (depth - 8)), std::byte(0xf8 | (depth - 8)), std::byte{0}, std::byte{0},
-      std::byte((sequence.temporal_layers << 3) | (unsigned(sequence.temporal_id_nested) << 2) | 3), std::byte{3}});
-  for (unsigned i = 0; i < sets.size(); ++i) {
-    const auto& set = sets[i];
-    if (data.size() > 65533) VideoInvalid("HEVC configuration exceeds 64 KiB");
-    data.insert(data.end(), {std::byte(0xa0 | i), std::byte{0}, std::byte(set.size())});
-    for (const auto nal : set) {
-      if (nal.size() > 65535 || data.size() + 2 + nal.size() > 65536) VideoInvalid("HEVC configuration exceeds 64 KiB");
-      data.insert(data.end(), {std::byte(nal.size() >> 8), std::byte(nal.size())});
-      data.insert(data.end(), nal.begin(), nal.end());
-    }
-  }
+  NalParameters parameters{true, 4, {}};
+  for (const auto& group : sets)
+    for (const auto nal : group) parameters.sets.emplace_back(nal.begin(), nal.end());
   return {sequence.width, sequence.height, {sequence.left, sequence.top, sequence.visible_width, sequence.visible_height},
-      std::move(data), CodecId::Hevc};
+      parameters.Record(), CodecId::Hevc};
 }
 }
+
 CodecResult<VideoEncodeFormat> ReadAnnexBVideoFormat(std::span<const std::byte> parameters, CodecId codec) {
   using R = CodecResult<VideoEncodeFormat>;
   try {
@@ -376,13 +388,16 @@ CodecResult<VideoEncodeFormat> ReadAnnexBVideoFormat(std::span<const std::byte> 
     return R::Failure(Error(CodecErrorCode::InvalidData, failure.what()));
   }
 }
+
 std::size_t VideoEncoderWindow(const VideoEncoderConfig& config) {
   return std::min<std::size_t>({config.limits.output_items, config.limits.output_bytes / config.max_packet_bytes, 32});
 }
+
 std::uint32_t VideoEncoderBFrames(const VideoEncoderConfig& config) {
   if (config.codec == CodecId::ProRes || config.codec == CodecId::Av1 || (config.codec == CodecId::H264 && config.profile == H264Profile::Baseline)) return 0;
   return config.max_b_frames.value_or(static_cast<std::uint32_t>(std::min<std::size_t>(2, VideoEncoderWindow(config) - 2)));
 }
+
 CodecResult<std::size_t> ValidateVideoEncoderConfig(const VideoEncoderConfig& config) {
   using R = CodecResult<std::size_t>;
   const auto& input = config.input;
@@ -392,6 +407,16 @@ CodecResult<std::size_t> ValidateVideoEncoderConfig(const VideoEncoderConfig& co
 #ifndef MEDIA_HAS_AOM
   if (av1) return R::Failure(Error(CodecErrorCode::Unsupported, "AV1 encoding requires libaom"));
 #endif
+  if (!ValidAcceleration(config.acceleration))
+    return R::Failure(Error(CodecErrorCode::InvalidArgument, "Unknown encoder acceleration preference"));
+  if (config.bitrate_mode != VideoBitrateMode::Automatic && config.bitrate_mode != VideoBitrateMode::Constant &&
+      config.bitrate_mode != VideoBitrateMode::Variable)
+    return R::Failure(Error(CodecErrorCode::InvalidArgument, "Unknown bitrate mode"));
+  if (config.peak_bitrate && (*config.peak_bitrate < config.bitrate || *config.peak_bitrate > INT32_MAX ||
+      config.bitrate_mode == VideoBitrateMode::Constant))
+    return R::Failure(Error(CodecErrorCode::InvalidArgument, "Peak bitrate requires variable rate control and a valid upper bound"));
+  if ((prores && config.bitrate_mode != VideoBitrateMode::Automatic) || ((prores || av1) && config.peak_bitrate))
+    return R::Failure(Error(CodecErrorCode::Unsupported, "Rate control is unavailable for this codec"));
   const bool ten_bit = input.pixel_format == VideoPixelFormat::P010;
   const bool p210 = input.pixel_format == VideoPixelFormat::P210;
   const bool platform_storage = config.input_storage == VideoStorage::Platform;
@@ -433,6 +458,7 @@ CodecResult<std::size_t> ValidateVideoEncoderConfig(const VideoEncoderConfig& co
     return R::Failure(Error(CodecErrorCode::InvalidArgument, "Video encoder queues cannot fit a picture or the requested delay window"));
   return R::Success(bytes);
 }
+
 void CopyVideoEncoderPixels(const VideoFrame& frame, VideoPixelFormat layout, std::span<std::byte> target) {
   if (frame.Storage() != VideoStorage::Cpu) throw std::invalid_argument("Expected a CPU video frame");
   const auto width = frame.format.width, height = frame.format.height;
@@ -493,6 +519,7 @@ void CopyVideoEncoderPixels(const VideoFrame& frame, VideoPixelFormat layout, st
     else { target[base + index] = u; target[base + chroma + index] = v; }
   }
 }
+
 CodecResult<VideoEncodeFormat> ReadVideoEncodeFormat(std::span<const std::byte> description, const VideoEncoderConfig& config,
     bool complete_avc_color) {
   using R = CodecResult<VideoEncodeFormat>;
@@ -537,21 +564,12 @@ CodecResult<VideoEncodeFormat> ReadVideoEncodeFormat(std::span<const std::byte> 
       VideoInvalid("H.264 encoder configuration needs bounded SPS and PPS data");
     auto format = VideoGeometry(sps[0], config);
     for (auto nal : sps) if (VideoGeometry(nal, config) != format) VideoUnsupported("H.264 parameter sets describe different pictures");
-    Bytes data{std::byte{1}, sps[0][1], sps[0][2], sps[0][3], std::byte{255}, std::byte(224 | sps.size())};
-    auto append = [&](const auto& nals) {
-      for (auto nal : nals) {
-        if (nal.size() > 65535 || data.size() + 2 + nal.size() > 65532) VideoInvalid("H.264 parameter sets exceed 64 KiB");
-        data.push_back(std::byte(nal.size() >> 8)); data.push_back(std::byte(nal.size()));
-        data.insert(data.end(), nal.begin(), nal.end());
-      }
-    };
-    append(sps); data.push_back(std::byte(pps.size())); append(pps);
-    if (config.profile == H264Profile::High) data.insert(data.end(), {std::byte{253}, std::byte{248}, std::byte{248}, std::byte{0}});
-    format.initialization_data = std::move(data);
+    format.initialization_data = NalParameters{false, 4, std::move(parsed.parameters)}.Record();
     return R::Success(std::move(format));
   } catch (const VideoSyntaxFailure& failure) { return R::Failure(failure.error); }
   catch (const std::invalid_argument& failure) { return R::Failure(Error(CodecErrorCode::InvalidData, failure.what())); }
 }
+
 CodecResult<VideoEncodeFormat> ReadVideoEncodeFormatFromPacket(std::span<const std::byte> packet, const VideoEncoderConfig& config) {
   using R = CodecResult<VideoEncodeFormat>;
   try {
@@ -598,6 +616,7 @@ CodecResult<Bytes> NormalizeVideoEncoderPacket(std::span<const std::byte> bytes,
   } catch (const VideoSyntaxFailure& failure) { return R::Failure(failure.error); }
   catch (const std::invalid_argument& failure) { return R::Failure(Error(CodecErrorCode::InvalidData, failure.what())); }
 }
+
 CodecResult<VideoEncoderPicture> InspectVideoEncoderPacket(const EncodedPacket& packet, const VideoEncodeFormat& format) {
   using R = CodecResult<VideoEncoderPicture>;
   if (format.codec == CodecId::ProRes) {
@@ -614,7 +633,7 @@ CodecResult<VideoEncoderPicture> InspectVideoEncoderPacket(const EncodedPacket& 
     if (format.codec == CodecId::Hevc) {
       const auto parameters = ParseHevcConfiguration(format.initialization_data, true, true).parameters;
       const auto bytes = packet.data.AsBytes();
-      VideoEncoderPicture picture{IsHevcIdr(bytes, 4, false, true), false, false};
+      VideoEncoderPicture picture{InspectHevc(bytes, 4, false, true).Idr(), false, false};
       for (const auto nal : VideoNals(bytes, 4, CodecId::Hevc)) {
         const auto type = HevcNalType(nal);
         if (type < 32 && (std::to_integer<unsigned>(nal[2]) & 128))

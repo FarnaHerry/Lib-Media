@@ -242,8 +242,7 @@ VideoDecoderConfig VideoConfig(const MediaSampleDescription& description, VideoS
     VideoPixelFormat prores_output = VideoPixelFormat::P010) {
   if (!description.coded_width || !description.coded_height)
     throw std::runtime_error("Decoded preview requires known video dimensions");
-  if (description.codec == CodecId::Hevc && (description.framing != PacketFraming::LengthPrefixedNals ||
-      (!description.sample_entry.empty() && description.sample_entry != "hvc1")))
+  if (description.codec == CodecId::Hevc && description.framing != PacketFraming::LengthPrefixedNals)
     throw std::runtime_error("The HEVC preview requires length-prefixed packets with a separate configuration");
   if (description.codec == CodecId::ProRes) {
     constexpr std::string_view entries[] = {"apcn",

@@ -199,7 +199,8 @@ struct MediaSampleDescription {
   /// Known visible area in coded luma pixels.
   std::optional<VideoRectangle> visible;
   /// Four-character ISO BMFF or QuickTime sample entry for mappings that distinguish variants.
-  /// HEVC retains hvc1 or hev1. ProRes retains its profile entry, such as apch. MOV data tracks use tmcd or mebx.
+  /// AVC retains avc3 and defaults to avc1. HEVC retains hvc1 or hev1. The avc3 and hev1 entries allow
+  /// in-band parameter sets. ProRes retains its profile entry, such as apch. MOV data tracks use tmcd or mebx.
   /// AC-3, E-AC-3, DTS, and opaque audio descriptions retain the original entry identifier.
   /// Empty selects hvc1 for HEVC or av01 for AV1. ProRes output requires an explicit profile entry.
   std::string sample_entry;
@@ -409,8 +410,10 @@ class MediaDemuxer final {
 public:
   /// Transfers the session and its stream.
   MediaDemuxer(MediaDemuxer&&) noexcept;
+
   /// Releases the current session and takes the supplied one.
   MediaDemuxer& operator=(MediaDemuxer&&) noexcept;
+
   /// Releases the input.
   ~MediaDemuxer();
 
@@ -436,26 +439,33 @@ public:
                                            ContainerInputMode mode);
 
   /// @return The recognized container format. Requires a live session.
-  [[nodiscard]] ContainerFormat Format() const;
+  ContainerFormat Format() const;
+
   /// @return The recognized layout. Requires a live session.
-  [[nodiscard]] ContainerLayout Layout() const;
+  ContainerLayout Layout() const;
+
   /// @return The Matroska or WebM Segment tick duration, including the format default when omitted in the file.
   /// Other formats return std::nullopt. Requires a live session and preserves the read position.
   std::optional<std::chrono::nanoseconds> EbmlTimestampScale() const;
+
   /// @brief Reads metadata for a Matroska packet copy, including metadata after the Clusters.
   /// Requires random access and preserves the read position. Uses SeekHead when it indexes the Segment header,
   /// with a bounded element scan for unindexed input. Retained bytes survive session closure.
   /// @return Segment metadata, or an error if the format, stream, or metadata cannot be read.
   ContainerResult<MatroskaMetadata> ReadMatroskaMetadata();
+
   /// @return Tracks and their known sample descriptions, borrowed until the next session mutation.
-  [[nodiscard]] std::span<const MediaTrack> Tracks() const;
+  std::span<const MediaTrack> Tracks() const;
+
   /// @return File tags and cover art, if recognized. Artwork retains its storage after closing.
   std::optional<MediaAudioMetadata> AudioMetadata() const;
+
   /// @return Known presentation start on the session timeline. Requires a live session.
-  [[nodiscard]] std::optional<MediaTimestamp> StartTime() const;
+  std::optional<MediaTimestamp> StartTime() const;
+
   /// @return Known presentation duration. Requires a live session.
   /// MP4 and MOV include declared empty edits at the end of the timeline.
-  [[nodiscard]] std::optional<MediaTimestamp> Duration() const;
+  std::optional<MediaTimestamp> Duration() const;
 
   /// @brief Returns the bounds of the samples presented by the track's supported edits.
   /// @param track_id Track identity in this session.
@@ -503,6 +513,7 @@ public:
 
 private:
   explicit MediaDemuxer(std::unique_ptr<detail::ContainerReader> reader);
+
   detail::ContainerReader& Require() const;
   std::unique_ptr<detail::ContainerReader> reader_;
 };
@@ -524,6 +535,8 @@ struct MediaMuxerOptions {
 /// @brief Owns a synchronous, move-only container writing session.
 ///
 /// Submit packets in decode order within each track. Finish() completes the container and closes the stream.
+/// Annex B accepts one unrotated track with length-prefixed AVC or HEVC packets. It writes start codes
+/// and repeats active parameter sets at random access. No timestamps are stored in the elementary stream.
 /// Dropping a session before successful Finish() can leave partial output.
 class MediaMuxer final {
 public:
@@ -536,8 +549,10 @@ public:
 
   /// Transfers the session and its stream.
   MediaMuxer(MediaMuxer&&) noexcept;
+
   /// Abandons the current output and takes the supplied session.
   MediaMuxer& operator=(MediaMuxer&&) noexcept;
+
   /// Releases the output without finishing it.
   ~MediaMuxer();
 

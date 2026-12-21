@@ -570,7 +570,7 @@ public:
       const bool avc = description.codec == CodecId::H264;
       const auto length = (Number<std::uint8_t>(description.initialization_data, avc ? 4 : 21) & 3) + 1;
       independent = avc ? AvcIdr(data, length, WriteError)
-                        : HevcIdr(data, length, VideoEntry(description) == "hvc1", WriteError);
+                        : HevcRandomAccess(data, length, VideoEntry(description) == "hvc1", WriteError);
     } else if (description.codec == CodecId::Av1) {
       independent = Av1Sync(data, WriteError);
       if (packet.sync_sample == true && !independent) Fail(WriteError, "AV1 sync sample has no random-access key frame");
@@ -834,8 +834,9 @@ void ValidateMp4(ContainerFormat format, std::span<const MediaTrack> tracks, con
           Fail(WriteError, "Invalid QuickTime data track description");
         ValidateMovDataDescription(description.sample_entry, description.initialization_data, WriteError);
       } else if (track.kind == TrackKind::Video) {
-        if (description.codec == CodecId::H264 && description.framing == PacketFraming::LengthPrefixedNals && VideoEntry(description) == "avc1") {
-          const auto config = ParseAvc(description.initialization_data);
+        if (description.codec == CodecId::H264 && description.framing == PacketFraming::LengthPrefixedNals &&
+            (VideoEntry(description) == "avc1" || VideoEntry(description) == "avc3")) {
+          const auto config = ParseAvc(description.initialization_data, VideoEntry(description) == "avc3");
           if (!config.Succeeded()) Fail(ContainerErrorCode::Unsupported, config.Error().message);
         } else if (description.codec == CodecId::Hevc && description.framing == PacketFraming::LengthPrefixedNals &&
                    (VideoEntry(description) == "hvc1" || VideoEntry(description) == "hev1")) {

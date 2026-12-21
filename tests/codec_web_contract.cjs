@@ -9,7 +9,7 @@ function environment() {
   class Decoder {
     static isConfigSupported(config) { return new Promise(resolve => probes.push(() => resolve({supported: true, config}))); }
     constructor(callbacks) { this.callbacks = callbacks; this.state = 'unconfigured'; this.closed = 0; decoders.push(this); }
-    configure() { this.state = 'configured'; }
+    configure(config) { this.config = config; this.state = 'configured'; }
     decode(chunk) { this.chunk = chunk; }
     flush() { return new Promise(resolve => { this.resolveFlush = resolve; }); }
     close() { this.state = 'closed'; ++this.closed; }
@@ -47,8 +47,9 @@ async function run() {
   decoders[0].callbacks.output({close() { ++closed; }});
   assert.equal(closed, 2, 'Late frame was not released');
 
-  const video = api.open({audio: false, width: 4, height: 4, description: new Uint8Array([1,77,0,30])});
+  const video = api.open({audio: false, width: 4, height: 4, acceleration: 'prefer-hardware', description: new Uint8Array([1,77,0,30])});
   probes.shift()(); await turn();
+  assert.equal(decoders[1].config.hardwareAcceleration, 'prefer-hardware');
   let copied, frameClosed = false;
   decoders[1].callbacks.output({timestamp: 0, duration: 1, codedWidth: 4, codedHeight: 4, displayWidth: 4, displayHeight: 4,
     format: 'NV12', visibleRect: {x: 0, y: 0, width: 4, height: 4}, colorSpace: {toJSON() { return {}; }},

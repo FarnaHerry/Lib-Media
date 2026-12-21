@@ -142,9 +142,9 @@ public:
         stream.pending_video->packet.duration = stream.last_delta;
         Queue(std::move(*stream.pending_video));
       }
-      if (stream.video && stream.video->Description().codec != CodecId::Unknown)
+      if (stream.video && !stream.video->Descriptions().empty())
         tracks.push_back({.id = stream.id, .kind = TrackKind::Video, .timescale = Clock,
-            .descriptions = {stream.video->Description()}});
+            .descriptions = stream.video->Descriptions()});
       if (!stream.rejected && !stream.audio.descriptions.empty())
         tracks.push_back(std::move(stream.audio));
     }

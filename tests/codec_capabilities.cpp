@@ -24,7 +24,9 @@ template<class T> struct Reply {
     ++calls;
     if (!result) result = std::move(value);
   }
+
   bool Ready() { std::lock_guard lock(mutex); return result.has_value(); }
+
   T Take() {
     std::lock_guard lock(mutex);
     Check(calls == 1, "A capability query did not complete exactly once");
@@ -35,34 +37,52 @@ template<class T> struct Reply {
 void Range(const std::optional<CodecUIntRange>& range) {
   if (range) Check(range->maximum >= range->minimum && range->step > 0, "Invalid capability range");
 }
+
 void Limits(const CodecAudioLimits& value) { Range(value.sample_rate); Range(value.channels); Range(value.bitrate); }
+
 void Limits(const CodecVideoLimits& value) {
   Range(value.width); Range(value.height); Range(value.bitrate);
   if (value.width_alignment) Check(*value.width_alignment > 0, "Invalid width alignment");
   if (value.height_alignment) Check(*value.height_alignment > 0, "Invalid height alignment");
   if (value.maximum_frame_rate) Check(std::isfinite(*value.maximum_frame_rate) && *value.maximum_frame_rate > 0, "Invalid frame-rate bound");
 }
+
 template<class T> void Candidates(const std::vector<CodecCapability<T>>& values, CodecSupport availability) {
   Check(!values.empty(), "Capability candidates were omitted");
   if (availability == CodecSupport::Unsupported) for (const auto& value : values)
     Check(value.support == CodecSupport::Unsupported, "Unavailable component advertised usable candidates");
 }
+
 template<class T> void Audio(const T& value) {
   Limits(value.library_limits); Limits(value.platform_limits);
   Candidates(value.sample_formats, value.availability); Candidates(value.packings, value.availability);
   Candidates(value.sample_rates, value.availability); Candidates(value.channel_layouts, value.availability);
 }
+
 const char* Support(CodecSupport value) {
   return value == CodecSupport::Supported ? "supported" : value == CodecSupport::Unsupported ? "unsupported" : "unknown";
 }
 }
+
 int main() {
   try {
     Reply<AudioDecoderCapabilities> audio_decoder;
     Reply<VideoDecoderCapabilities> video_decoder;
     Reply<AudioEncoderCapabilities> audio_encoder;
     Reply<VideoEncoderCapabilities> video_encoder;
-    constexpr std::array audio_codecs{CodecId::Opus, CodecId::Flac, CodecId::Mp3};
+    constexpr std::array audio_codecs{CodecId::Opus, CodecId::Flac, CodecId::Mp3, CodecId::Vorbis, CodecId::Alac};
+    constexpr std::array pictures{CodecId::Hevc, CodecId::Vp8, CodecId::Vp9, CodecId::Av1, CodecId::ProRes};
+    std::array<Reply<VideoDecoderCapabilities>, pictures.size()> decoders;
+    std::array<Reply<VideoEncoderCapabilities>, pictures.size()> encoders;
+    Reply<AudioEncoderCapabilities> flac, mp3;
+    Reply<AudioDecoderCapabilities> imported;
+    AudioDecoder::QueryCapabilities(CodecId::Ac3, [&](auto result) { imported.Receive(std::move(result)); });
+    AudioEncoder::QueryCapabilities(CodecId::Flac, [&](auto result) { flac.Receive(std::move(result)); });
+    AudioEncoder::QueryCapabilities(CodecId::Mp3, [&](auto result) { mp3.Receive(std::move(result)); });
+    for (std::size_t i = 0; i < pictures.size(); ++i) {
+      VideoDecoder::QueryCapabilities(pictures[i], [&, i](auto result) { decoders[i].Receive(std::move(result)); });
+      VideoEncoder::QueryCapabilities(pictures[i], [&, i](auto result) { encoders[i].Receive(std::move(result)); });
+    }
     std::array<Reply<AudioDecoderCapabilities>, audio_codecs.size()> audio_queries;
     AudioDecoder::QueryCapabilities([&](auto result) { audio_decoder.Receive(std::move(result)); });
     VideoDecoder::QueryCapabilities([&](auto result) { video_decoder.Receive(std::move(result)); });
@@ -74,6 +94,9 @@ int main() {
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
     while (!audio_decoder.Ready() || !video_decoder.Ready() || !audio_encoder.Ready() || !video_encoder.Ready() ||
+        !flac.Ready() || !mp3.Ready() || !imported.Ready() ||
+        !std::ranges::all_of(decoders, &Reply<VideoDecoderCapabilities>::Ready) ||
+        !std::ranges::all_of(encoders, &Reply<VideoEncoderCapabilities>::Ready) ||
         !std::ranges::all_of(audio_queries, &Reply<AudioDecoderCapabilities>::Ready)) {
       Check(std::chrono::steady_clock::now() < deadline, "Capability query timed out without a UI runtime");
 #ifdef __EMSCRIPTEN__
@@ -85,6 +108,28 @@ int main() {
     auto ad = audio_decoder.Take(); const auto ae = audio_encoder.Take();
     const auto vd = video_decoder.Take(); const auto ve = video_encoder.Take();
     Audio(ad); Audio(ae);
+    const auto lossless = flac.Take(), lossy = mp3.Take();
+    Audio(lossless); Audio(lossy);
+    Check(lossless.sample_formats.size() == 2 && !lossless.library_limits.bitrate &&
+          lossy.sample_rates.size() == 3 && lossy.library_limits.bitrate && lossy.library_limits.bitrate->maximum == 320000,
+          "Audio encoder discovery leaked AAC constraints");
+    Check(imported.Take().availability == CodecSupport::Unsupported, "AC-3 advertised a built-in decoder");
+    for (std::size_t i = 0; i < pictures.size(); ++i) {
+      auto decoder = decoders[i].Take();
+      auto encoder = encoders[i].Take();
+      Check(decoder.profiles.empty() && encoder.profiles.empty(), "Non-AVC query advertised H.264 profiles");
+      Candidates(decoder.pixel_formats, decoder.availability);
+      Candidates(encoder.pixel_formats, encoder.availability);
+      if (pictures[i] == CodecId::Vp8 || pictures[i] == CodecId::Vp9)
+        Check(encoder.availability == CodecSupport::Unsupported, "VPx encoder was advertised");
+#ifdef __APPLE__
+      if (pictures[i] == CodecId::Vp8)
+        Check(decoder.availability == CodecSupport::Unsupported, "VP8 availability contradicted the Apple decoder");
+#endif
+      if (pictures[i] == CodecId::Hevc)
+        Check(decoder.pixel_formats.back().value == VideoPixelFormat::P010 &&
+              encoder.pixel_formats.back().value == VideoPixelFormat::P010, "Missing HEVC Main10 candidates");
+    }
     for (auto& query : audio_queries) Audio(query.Take());
     Limits(vd.library_limits); Limits(vd.platform_limits);
     Limits(ve.library_limits); Limits(ve.platform_limits);

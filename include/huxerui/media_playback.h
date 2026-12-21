@@ -330,7 +330,7 @@ public:
 
   /// @brief Capture the current input and publication generation without retaining the session.
   /// @return The current token, or an invalid token for a closed or moved-from handle.
-  [[nodiscard]] PlaybackEpoch Epoch() const;
+  PlaybackEpoch Epoch() const;
 
   /// @brief Read one coherent copy of the published transport and timing state.
   ///
@@ -339,7 +339,7 @@ public:
   /// @return The current snapshot, including any operational error. A moved-from handle returns a default
   /// closed snapshot.
   /// @see PlaybackSnapshot, AudioPlaybackConfig::wakeup
-  [[nodiscard]] PlaybackSnapshot Snapshot() const;
+  PlaybackSnapshot Snapshot() const;
 
   /// @brief Retire the session and schedule platform discard and release.
   ///

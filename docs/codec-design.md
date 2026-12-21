@@ -6,10 +6,10 @@ implemented. The [codec guide](media-codec.md) records platform validation and t
 
 The current implementation provides typed asynchronous capability snapshots and concrete asynchronous Probe calls.
 Discovery distinguishes supported, unsupported, and unknown facts, with separate library/platform bounds and independent
-H.264 B-picture policies. It reports hardware availability only when reliably knowable, without hardware selection. Windows
+H.264 B-picture policies. Video acceleration preferences remain independent of reported hardware availability. Windows
 starts with synchronous system MFTs; Linux requires GStreamer. Video decoding reserves a conservative
-34-frame capacity and a 16-frame presentation window. Low-latency tuning, asynchronous MFT enumeration, hardware policy,
-and platform optimizations remain later milestones. Runtime acceptance is recorded separately for each platform.
+34-frame capacity and a 16-frame presentation window. Encoder latency hints do not change those decoder bounds.
+Asynchronous MFT enumeration remains a later milestone. Runtime acceptance is recorded separately for each platform.
 
 Lib-Media will implement the codec foundation first, then build decoded-input playback on the resulting media values.
 Encoding belongs to the codec feature, but completing every encoder is not a prerequisite for decoded playback.
@@ -381,8 +381,8 @@ rules. Neither platform group permits blocking the control lane while awaiting r
 ## Capabilities and platform adapters
 
 Use `QueryCapabilities()` on each codec class to prepare candidates, `Probe()` for the complete chosen configuration,
-and `Create()` to allocate a session. The implemented snapshots cover AAC-LC and H.264 through the currently selected
-adapters. Library constraints and platform-reported bounds are separate; absent bounds and incomplete evidence remain
+and `Create()` to allocate a session. The default queries cover AAC-LC and H.264. Pass a `CodecId` for a codec-specific
+snapshot, including optional software codecs. Library constraints and platform-reported bounds are separate; absent bounds and incomplete evidence remain
 unknown. Profile support, no-B control, automatic B policy, and positive numeric B bounds are independent facts.
 No Cartesian combination guarantee, application-wide registry, alternate-backend policy, or bundled fallback is added.
 Queries own their native worker or Web promise observation lifetime independently of existing sessions. See the

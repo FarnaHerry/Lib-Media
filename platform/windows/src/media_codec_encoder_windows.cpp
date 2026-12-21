@@ -20,6 +20,7 @@ struct EncoderFailure { CodecError error; };
 void Require(HRESULT status, const char* message, CodecErrorCode code = CodecErrorCode::PlatformFailure) {
   if (FAILED(status)) throw EncoderFailure{Error(code, message, std::to_string(status))};
 }
+
 template<class T, class F> CodecResult<T> Guard(F work) {
   try {
     if constexpr (std::is_void_v<T>) { work(); return CodecResult<void>::Success(); }
@@ -70,6 +71,7 @@ public:
       Require(encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Cannot start AAC encoding");
     });
   }
+
   CodecResult<SubmitStatus> Submit(std::span<const std::byte> pcm, std::uint32_t samples, std::int64_t first_sample) override {
     return Guard<SubmitStatus>([&] {
       const auto pts = MediaTimestamp{first_sample, config_.input.sample_rate}.Rescale(10000000);
@@ -94,6 +96,7 @@ public:
       return SubmitStatus::Accepted;
     });
   }
+
   CodecResult<std::optional<AudioEncoderBackendOutput>> Poll() override {
     return Guard<std::optional<AudioEncoderBackendOutput>>([&]() -> std::optional<AudioEncoderBackendOutput> {
       if (eos_) return std::nullopt;
@@ -139,6 +142,7 @@ public:
       return packet;
     });
   }
+
   CodecResult<SubmitStatus> Finish() override {
     return Guard<SubmitStatus>([&] {
       Require(encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0), "AAC encoder rejected EOS");
@@ -147,6 +151,7 @@ public:
       return SubmitStatus::Accepted;
     });
   }
+
   CodecResult<void> Close() override {
     std::optional<CodecError> error;
     if (encoder_) {
@@ -170,6 +175,7 @@ private:
   bool com_ = false, mf_ = false, described_ = false, finished_ = false, eos_ = false;
 };
 } // namespace
+
 std::unique_ptr<AudioEncoderBackend> MakeAudioEncoderBackend() { return std::make_unique<WindowsAudioEncoder>(); }
 
 namespace {
@@ -208,6 +214,18 @@ public:
       } else if (config.max_b_frames.value_or(0) || (hevc && device_ && config.max_b_frames)) {
         throw EncoderFailure{Error(CodecErrorCode::Unsupported, "Video encoder cannot enforce the requested B-picture bound")};
       }
+      if (config.bitrate_mode != VideoBitrateMode::Automatic || config.peak_bitrate) {
+        Set(CODECAPI_AVEncCommonRateControlMode, config.bitrate_mode == VideoBitrateMode::Constant ?
+            eAVEncCommonRateControlMode_CBR : config.peak_bitrate ?
+            eAVEncCommonRateControlMode_PeakConstrainedVBR : eAVEncCommonRateControlMode_UnconstrainedVBR);
+        if (config.peak_bitrate) Set(CODECAPI_AVEncCommonMaxBitRate, *config.peak_bitrate);
+      }
+      if (config.realtime && controls_->IsSupported(&CODECAPI_AVEncCommonRealTime) == S_OK) {
+        VARIANT realtime{};
+        realtime.vt = VT_BOOL;
+        realtime.boolVal = VARIANT_TRUE;
+        Require(controls_->SetValue(&CODECAPI_AVEncCommonRealTime, &realtime), "Cannot enable real-time encoding", CodecErrorCode::Unsupported);
+      }
       Set(CODECAPI_AVEncMPVGOPSize, config.key_frame_interval);
       if (!hevc && !device_) Set(CODECAPI_AVEncNumWorkerThreads, 1);
       VARIANT latency{}; latency.vt = VT_BOOL;
@@ -244,6 +262,7 @@ public:
       frame_bytes_ = std::size_t(row) * config.input.height * 3 / 2;
     });
   }
+
   CodecResult<SubmitStatus> Submit(const VideoFrame& frame) override {
     return Guard<SubmitStatus>([&] {
       if (events_ && !need_input_) return SubmitStatus::WouldBlock;
@@ -286,6 +305,7 @@ public:
       return SubmitStatus::Accepted;
     });
   }
+
   CodecResult<std::optional<VideoEncoderBackendOutput>> Poll() override {
     return Guard<std::optional<VideoEncoderBackendOutput>>([&]() -> std::optional<VideoEncoderBackendOutput> {
       if (pending_) { auto value = std::move(*pending_); pending_.reset(); return value; }
@@ -376,7 +396,9 @@ public:
       return packet;
     });
   }
+
   CodecResult<void> RequestKeyFrame() override { key_requested_ = true; return CodecResult<void>::Success(); }
+
   CodecResult<SubmitStatus> Finish() override {
     return Guard<SubmitStatus>([&] {
       Require(encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, input_stream_), "Video encoder rejected EOS");
@@ -385,6 +407,7 @@ public:
       return SubmitStatus::Accepted;
     });
   }
+
   CodecResult<void> Close() override {
     std::optional<CodecError> failure;
     if (streaming_ && (input_submitted_ || device_)) {
@@ -406,6 +429,7 @@ public:
     if (com_) { CoUninitialize(); com_ = false; }
     return failure ? CodecResult<void>::Failure(*failure) : CodecResult<void>::Success();
   }
+
 private:
   bool HardwareAvc() const { return device_ && config_.codec == CodecId::H264; }
 
@@ -518,6 +542,7 @@ private:
       throw EncoderFailure{Error(CodecErrorCode::InvalidData, "Video codec timeline exceeds signed timestamp bounds")};
     return value - offset;
   }
+
   void Set(const GUID& property, ULONG value) {
     VARIANT setting{}; setting.vt = VT_UI4; setting.ulVal = value;
     Require(controls_->SetValue(&property, &setting), "Video encoder rejected a requested control", CodecErrorCode::Unsupported);
@@ -528,6 +553,7 @@ private:
     if (!matches && property != CODECAPI_AVEncVideoForceKeyFrame)
       throw EncoderFailure{Error(CodecErrorCode::Unsupported, "Video encoder changed a requested control")};
   }
+
   static void SetColor(IMFMediaType* type, const VideoFormat& input) {
     if (input.primaries != ColorPrimaries::Unknown)
       Require(type->SetUINT32(MF_MT_VIDEO_PRIMARIES, input.primaries == ColorPrimaries::BT709 ? MFVideoPrimaries_BT709 :
@@ -540,6 +566,7 @@ private:
     if (input.range != ColorRange::Unknown)
       Require(type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, input.range == ColorRange::Full ? MFNominalRange_0_255 : MFNominalRange_16_235), "Cannot set video range");
   }
+
   VideoEncodeFormat ReadFormat(std::span<const std::byte> access_unit) {
     ComPtr<IMFMediaType> type;
     Require(encoder_->GetOutputCurrentType(output_stream_, &type), "Cannot query video configuration");
@@ -578,5 +605,6 @@ private:
   bool com_ = false, mf_ = false, input_submitted_ = false, variable_timing_ = false, key_requested_ = false, finished_ = false, eos_ = false;
 };
 }
+
 std::unique_ptr<VideoEncoderBackend> MakeVideoEncoderBackend() { return std::make_unique<WindowsVideoEncoder>(); }
 } // namespace huxerui::media::detail

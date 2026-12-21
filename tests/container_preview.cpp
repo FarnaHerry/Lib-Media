@@ -42,6 +42,7 @@ using namespace std::chrono_literals;
 
 #if defined(__APPLE__) && TARGET_OS_OSX
 void CheckProResReadback(const File& source, const File& export_file);
+
 void CheckAudioReadback(const File& source, const File& output, MediaTimestamp expected, unsigned channels);
 #endif
 
@@ -52,6 +53,7 @@ std::atomic<unsigned> texture_draws, readbacks;
 }
 
 extern "C" AMediaCodec* __real_AMediaCodec_createDecoderByType(const char* mime);
+
 extern "C" AMediaCodec* __wrap_AMediaCodec_createDecoderByType(const char* mime) {
   auto* decoder = __real_AMediaCodec_createDecoderByType(mime);
   if (decoder && pending_codecs) ++*pending_codecs;
@@ -59,6 +61,7 @@ extern "C" AMediaCodec* __wrap_AMediaCodec_createDecoderByType(const char* mime)
 }
 
 extern "C" media_status_t __real_AMediaCodec_delete(AMediaCodec* codec);
+
 extern "C" media_status_t __wrap_AMediaCodec_delete(AMediaCodec* codec) {
   const auto status = __real_AMediaCodec_delete(codec);
   if (pending_codecs) --*pending_codecs;
@@ -66,12 +69,14 @@ extern "C" media_status_t __wrap_AMediaCodec_delete(AMediaCodec* codec) {
 }
 
 extern "C" void __real_glDrawArrays(GLenum, GLint, GLsizei);
+
 extern "C" void __wrap_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
   ++texture_draws;
   __real_glDrawArrays(mode, first, count);
 }
 
 extern "C" void __real_glReadPixels(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*);
+
 extern "C" void __wrap_glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void* pixels) {
   ++readbacks;
   __real_glReadPixels(x, y, width, height, format, type, pixels);
@@ -807,28 +812,29 @@ void CheckVpxPreview(const TaskScope& tasks, testing::UiTest& ui, const File& te
   std::cout << codec << " and Opus passed preview, repeated seek, and WebM/MKV packet-copy readback\n";
 }
 
-void CheckMatroskaHevcPreview(const TaskScope& tasks, testing::UiTest& ui, const File& temporary) {
-  const auto input = Fixture("mkv-hevc-aac.mkv");
-  const auto copy = RunMovieExport(tasks, ui, temporary, input, ContainerFormat::Matroska);
-  CheckCopy(*input, *copy, ContainerFormat::Matroska);
+void CheckNalPreview(const TaskScope& tasks, testing::UiTest& ui, const File& temporary, const char* name,
+                     ContainerFormat format) {
+  const auto input = Fixture(name);
+  const auto copy = RunMovieExport(tasks, ui, temporary, input, format);
+  CheckCopy(*input, *copy, format);
   const auto source = media_preview::Open(*input);
   const auto config = VideoFixtureConfig(source.Tracks().front().descriptions.front(), VideoPixelFormat::NV12, VideoStorage::Cpu);
-  if (!CodecAvailable(ui, config, VideoDecoder::Probe, "Matroska HEVC preview decoder")) return;
+  if (!CodecAvailable(ui, config, VideoDecoder::Probe, "AVC/HEVC preview decoder")) return;
   Observations seen;
   std::exception_ptr failure;
   const auto playing = Play(tasks, copy, seen, failure);
-  Until(ui, failure, [&] { return seen.first_frame && seen.position > 0.07F; }, "Matroska HEVC preview did not start");
+  Until(ui, failure, [&] { return seen.first_frame && seen.position > 0.07F; }, "AVC/HEVC preview did not start");
   for (const auto target : {0.25F, 0.08F}) {
     const auto epoch = seen.epoch;
     seen.seek = target;
     Until(ui, failure, [&] { return seen.epoch > epoch && seen.first_frame && seen.position > target + 0.02F; },
-          "Matroska HEVC preview did not resume after seeking");
+          "AVC/HEVC preview did not resume after seeking");
     const auto pts = media_preview::Seconds(*seen.first_frame);
-    Check(pts >= target - 0.001F && pts < target + 0.1F, "Matroska HEVC seek displayed the wrong picture");
+    Check(pts >= target - 0.001F && pts < target + 0.1F, "AVC/HEVC seek displayed the wrong picture");
   }
   playing.Cancel();
   ui.Pump();
-  std::cout << "Matroska HEVC passed preview, repeated seek, and packet-copy readback\n";
+  std::cout << name << " passed preview, repeated seek, and packet-copy readback\n";
 }
 
 #if defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IOS)
@@ -1612,7 +1618,11 @@ int main(int argc, char** argv) {
       return 0;
     }
 #endif
-    CheckMatroskaHevcPreview(tasks, ui, temporary);
+    CheckNalPreview(tasks, ui, temporary, "mkv-hevc-aac.mkv", ContainerFormat::Matroska);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    CheckNalPreview(tasks, ui, temporary, "inband-avc3.mp4", ContainerFormat::Mp4);
+    CheckNalPreview(tasks, ui, temporary, "inband-hev1.mp4", ContainerFormat::Mp4);
+#endif
     for (const auto* name : {"preview-av1.webm", "preview-av1.mkv", "preview-av1.mp4"})
       CheckAv1Preview(tasks, ui, temporary, name);
     CheckAudioCopy(tasks, ui, temporary, "tagged-mp3.mp3");

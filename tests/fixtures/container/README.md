@@ -3,6 +3,14 @@
 These files use generated test patterns and sine waves. FFmpeg 6.1.1 produced the original files.
 FFmpeg is a fixture-generation and interoperability tool for these tests.
 
+- `inband-avc3.mp4`, `inband-hev1.mp4`, and `open-gop.h265` use 18 frames of FFmpeg
+  `testsrc2=size=128x96:rate=30` in 8-bit YUV 4:2:0 with a six-frame key interval.
+  The AVC file concatenates raw x264 encodes of 12 frames at QP 21 and six at QP 28, both without
+  B pictures. FFmpeg remuxed the stream with `-c:v copy -tag:v avc3`. The third IDR changes the PPS.
+  Both x265 streams use repeated headers, open GOPs, fixed key intervals, and scene cuts disabled.
+  The MP4 uses no B pictures and the default FFmpeg `hev1` entry. The raw stream uses
+  `--bframes 2 --b-adapt 0 --no-b-pyramid`. CRA pictures at presentation indices 6 and 12 each
+  precede two RASL pictures in decoding order.
 - `hevc-aac-portrait.mov` carries six HEVC frames, mono AAC-LC, and a clockwise 90-degree track
   matrix. The HEVC track uses the `hvc1` sample entry and the video packets include reordering.
 - `prores-pcm.mov` carries four ProRes 422 frames, 4000 stereo S24LE PCM sample frames, and an

@@ -15,13 +15,17 @@ DecoderState<Output>::DecoderState(DecoderConfig config, std::size_t bytes, Back
     cleanup_completed_ = std::move(c.cleanup_completed);
   }, config_);
 }
+
 template<class Output>
 CodecResult<std::shared_ptr<DecoderState<Output>>> DecoderState<Output>::Create(DecoderConfig config, BackendFactory factory) {
   using R = CodecResult<std::shared_ptr<DecoderState>>;
   const auto valid = ValidateConfig(config);
   if (!valid.Succeeded()) return R::Failure(valid.Error());
   try {
+    const auto prepared = PrepareDecoder(config);
+    if (!prepared.Succeeded()) return R::Failure(prepared.Error());
     auto state = std::shared_ptr<DecoderState>(new DecoderState(std::move(config), valid.Value(), std::move(factory)));
+    state->deferred_open_ = !prepared.Value();
     state->budget_->session = state;
     state->input_budget_->session = state;
 #ifndef __EMSCRIPTEN__
@@ -36,6 +40,7 @@ CodecResult<std::shared_ptr<DecoderState<Output>>> DecoderState<Output>::Create(
     return R::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot start decoder worker", error.what()));
   }
 }
+
 template<class Output> DecoderState<Output>::Credit::~Credit() {
   bool notify_session;
   {
@@ -52,6 +57,7 @@ template<class Output> DecoderState<Output>::Credit::~Credit() {
 #endif
   }
 }
+
 #ifdef __EMSCRIPTEN__
 template<class Output> void DecoderState<Output>::CreditAvailable() {
   std::lock_guard lock(mutex_);
@@ -60,6 +66,7 @@ template<class Output> void DecoderState<Output>::CreditAvailable() {
   ScheduleLocked();
 }
 #endif
+
 template<class Output> std::shared_ptr<typename DecoderState<Output>::Credit> DecoderState<Output>::Reserve() {
   std::lock_guard lock(budget_->mutex);
   if (budget_->items >= limits_.output_items || budget_->bytes > limits_.output_bytes - frame_bytes_) return {};
@@ -68,6 +75,7 @@ template<class Output> std::shared_ptr<typename DecoderState<Output>::Credit> De
   budget_->bytes += frame_bytes_;
   return credit;
 }
+
 template<class Output> std::shared_ptr<typename DecoderState<Output>::Credit> DecoderState<Output>::ReserveInput(std::size_t bytes) {
   std::lock_guard lock(input_budget_->mutex);
   if (input_budget_->items >= limits_.input_items || bytes > limits_.input_bytes - input_budget_->bytes) return {};
@@ -76,6 +84,7 @@ template<class Output> std::shared_ptr<typename DecoderState<Output>::Credit> De
   input_budget_->bytes += bytes;
   return credit;
 }
+
 template<class Output> void DecoderState<Output>::ScheduleLocked(unsigned delay) {
 #ifdef __EMSCRIPTEN__
   if (scheduled_) return;
@@ -86,10 +95,12 @@ template<class Output> void DecoderState<Output>::ScheduleLocked(unsigned delay)
   worker_->Schedule(delay);
 #endif
 }
+
 template<class Output> CodecError DecoderState<Output>::StateError() const {
   if (phase_ == Phase::Closed) return Error(CodecErrorCode::Closed, "Decoder is closed");
   return failure_.value_or(Error(CodecErrorCode::InvalidState, "Decoder cannot accept this operation in its current state"));
 }
+
 template<class Output> CodecResult<SubmitStatus> DecoderState<Output>::Submit(const EncodedPacket& packet) {
   using R = CodecResult<SubmitStatus>;
   std::lock_guard lock(mutex_);
@@ -97,24 +108,49 @@ template<class Output> CodecResult<SubmitStatus> DecoderState<Output>::Submit(co
   if (phase_ != Phase::Running) return R::Failure(StateError());
   const auto size = packet.data.AsBytes().size();
   if (size > limits_.input_bytes) return R::Failure(Error(CodecErrorCode::InvalidData, "Packet exceeds input byte limit"));
-  const auto valid = ValidatePacket(packet, config_, needs_key_);
+  NalSample sample;
+  const auto valid = ValidatePacket(packet, config_, needs_key_, &sample);
   if (!valid.Succeeded()) return R::Failure(valid.Error());
+  if (suppress_rasl_ && sample.rasl) return R::Success(SubmitStatus::Accepted);
   try {
     auto credit = ReserveInput(size);
     if (!credit) return R::Success(SubmitStatus::WouldBlock);
     struct Storage { Bytes bytes; std::shared_ptr<Credit> credit; };
-    auto owner = std::make_shared<Storage>(Storage{Bytes(packet.data.AsBytes().begin(), packet.data.AsBytes().end()), credit});
+    NalUpdate update;
+    std::shared_ptr<const Bytes> configuration;
+    if (sample.headers) {
+      const auto& video = std::get<VideoDecoderConfig>(config_);
+      update = ExtractParameters(video.codec, submitted_configuration_ ? *submitted_configuration_ :
+          video.initialization_data, packet.data.AsBytes());
+      if (!update.configuration.empty()) {
+        if (!sample.random_access || !packet.key_frame)
+          return R::Failure(Error(CodecErrorCode::Unsupported, "New video parameters require a marked random-access picture"));
+        auto changed = video;
+        changed.initialization_data = update.configuration;
+        auto bounds = ValidateConfig(changed);
+        if (!bounds.Succeeded()) return R::Failure(bounds.Error());
+        configuration = std::make_shared<const Bytes>(std::move(update.configuration));
+      }
+    } else update.picture.assign(packet.data.AsBytes().begin(), packet.data.AsBytes().end());
+    if (deferred_open_ && needs_key_ && !configuration)
+      return R::Failure(Error(CodecErrorCode::InvalidData, "The first packet must supply the missing video parameter sets"));
+    auto owner = std::make_shared<Storage>(Storage{std::move(update.picture), credit});
     auto copy = packet;
     copy.data = BufferReference(owner->bytes, owner);
     ScheduleLocked();
-    input_.push_back({std::move(copy), valid.Value()});
+    input_.push_back({std::move(copy), valid.Value(), configuration});
+    if (!sample.leading) suppress_rasl_ = sample.suppress_rasl && (needs_key_ || configuration);
+    if (configuration) submitted_configuration_ = std::move(configuration);
     credit->notify = true;
     needs_key_ = false;
     return R::Success(SubmitStatus::Accepted);
+  } catch (const std::invalid_argument& error) {
+    return R::Failure(Error(CodecErrorCode::InvalidData, error.what()));
   } catch (const std::bad_alloc&) {
     return R::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot copy codec input"));
   }
 }
+
 template<class Output> CodecResult<std::optional<Output>> DecoderState<Output>::Read() {
   using R = CodecResult<std::optional<Output>>;
   std::lock_guard lock(mutex_);
@@ -126,6 +162,7 @@ template<class Output> CodecResult<std::optional<Output>> DecoderState<Output>::
   ScheduleLocked();
   return R::Success(std::move(value));
 }
+
 template<class Output> CodecResult<void> DecoderState<Output>::Finish() {
   std::lock_guard lock(mutex_);
   if (phase_ == Phase::Closed) return CodecResult<void>::Failure(StateError());
@@ -135,6 +172,7 @@ template<class Output> CodecResult<void> DecoderState<Output>::Finish() {
   phase_ = Phase::Draining;
   return CodecResult<void>::Success();
 }
+
 template<class Output> CodecResult<void> DecoderState<Output>::Reset() {
   std::lock_guard lock(mutex_);
   if (phase_ == Phase::Closed) return CodecResult<void>::Failure(StateError());
@@ -146,6 +184,7 @@ template<class Output> CodecResult<void> DecoderState<Output>::Reset() {
   phase_ = Phase::Resetting;
   return CodecResult<void>::Success();
 }
+
 template<class Output> void DecoderState<Output>::Close() noexcept {
   std::lock_guard lock(mutex_);
   if (phase_ == Phase::Closed) return;
@@ -153,6 +192,7 @@ template<class Output> void DecoderState<Output>::Close() noexcept {
   ++generation_;
   if (!cleaned_) ScheduleLocked();
 }
+
 template<class Output> typename DecoderState<Output>::RetiredQueues DecoderState<Output>::ClearQueues() {
   RetiredQueues retired;
   input_.swap(retired.input);
@@ -163,8 +203,11 @@ template<class Output> typename DecoderState<Output>::RetiredQueues DecoderState
   last_format_.reset();
   finish_sent_ = eos_queued_ = waiting_credit_ = false;
   needs_key_ = true;
+  submitted_configuration_.reset();
+  suppress_rasl_ = reopening_ = false;
   return retired;
 }
+
 template<class Output> void DecoderState<Output>::Fail(CodecError error, std::uint64_t generation) {
   std::lock_guard lock(mutex_);
   if (generation != generation_ || phase_ == Phase::Closed || phase_ == Phase::Failed) return;
@@ -172,6 +215,7 @@ template<class Output> void DecoderState<Output>::Fail(CodecError error, std::ui
   phase_ = Phase::Failed;
   wake_pending_ = true;
 }
+
 template<class Output> void DecoderState<Output>::Notify() {
   bool admitted = false;
   {
@@ -181,6 +225,7 @@ template<class Output> void DecoderState<Output>::Notify() {
   }
   if (admitted && wakeup_) wakeup_();
 }
+
 template<class Output> void DecoderState<Output>::Cleanup() {
   auto result = backend_ ? backend_->Close() : CodecResult<void>::Success();
   if (cleanup_failure_) result = CodecResult<void>::Failure(*cleanup_failure_);
@@ -212,6 +257,7 @@ template<class Output> void DecoderState<Output>::Cleanup() {
   worker_->Finish(std::move(result), std::move(completion));
 #endif
 }
+
 template<class Output> void DecoderState<Output>::Run(bool credit_available) {
   std::uint64_t generation;
   Phase phase;
@@ -241,13 +287,13 @@ template<class Output> void DecoderState<Output>::Run(bool credit_available) {
         }
       }
       if (phase != Phase::Closed) {
-        if (!backend_) {
+        if (!backend_ && !deferred_open_) {
           backend_ = factory_();
           backend_generation_ = generation;
           const auto opened = backend_->Open(config_);
           if (!opened.Succeeded()) Fail(opened.Error(), generation);
         }
-        const auto ready = backend_->Ready();
+        const auto ready = backend_ ? backend_->Ready() : CodecResult<bool>::Success(true);
         if (!ready.Succeeded()) Fail(ready.Error(), generation);
         else {
           std::lock_guard lock(mutex_);
@@ -275,6 +321,7 @@ template<class Output> void DecoderState<Output>::Run(bool credit_available) {
   }
   if (terminal) Cleanup();
 }
+
 template<class Output> void DecoderState<Output>::PublishReordered(bool all) {
   constexpr bool video = std::is_same_v<Output, VideoDecodeOutput>;
   const auto delay = video && !all && !backend_->PresentationOrdered() ? 16u : 0u;
@@ -305,6 +352,7 @@ template<class Output> void DecoderState<Output>::PublishReordered(bool all) {
     wake_pending_ = true;
   }
 }
+
 template<class Output> void DecoderState<Output>::Publish(DecodedFrame frame, std::uint64_t generation) {
   const bool valid = std::visit([](const auto& f) { return f.Validate(); }, frame);
   std::lock_guard lock(mutex_);
@@ -343,19 +391,48 @@ template<class Output> void DecoderState<Output>::Publish(DecodedFrame frame, st
   wake_pending_ = true;
   PublishReordered(false);
 }
+
 template<class Output> void DecoderState<Output>::Process(std::uint64_t generation) {
   for (unsigned step = 0; step < 32; ++step) {
     {
       std::lock_guard lock(mutex_);
       if (generation != generation_ || (phase_ != Phase::Running && phase_ != Phase::Draining)) return;
     }
+    if (!backend_) {
+      DecoderConfig next;
+      {
+        std::lock_guard lock(mutex_);
+        if (generation != generation_ || phase_ == Phase::Closed) return;
+        if (input_.empty()) {
+          if (phase_ == Phase::Draining && !eos_queued_) {
+            output_.push_back(EndOfStream{});
+            wake_pending_ = eos_queued_ = true;
+          }
+          return;
+        }
+        next = config_;
+        std::get<VideoDecoderConfig>(next).initialization_data = *input_.front().configuration;
+        input_.front().configuration.reset();
+      }
+      backend_ = factory_();
+      backend_generation_ = generation;
+      const auto opened = backend_->Open(next);
+      if (!opened.Succeeded()) { Fail(opened.Error(), generation); return; }
+      reopening_ = true;
+    }
+    if (reopening_) {
+      const auto ready = backend_->Ready();
+      if (!ready.Succeeded()) { Fail(ready.Error(), generation); return; }
+      if (!ready.Value()) return;
+      reopening_ = false;
+    }
     auto polled = backend_->Poll();
     if (!polled.Succeeded()) { Fail(polled.Error(), generation); return; }
     if (polled.Value()) {
       if (auto* frame = std::get_if<DecodedFrame>(&*polled.Value())) Publish(std::move(*frame), generation);
       else {
-        std::lock_guard lock(mutex_);
-        if (generation != generation_ || phase_ != Phase::Draining) return;
+        std::unique_lock lock(mutex_);
+        if (generation != generation_ || phase_ == Phase::Closed || !finish_sent_) return;
         if (!inflight_.empty()) {
           failure_ = Error(CodecErrorCode::InvalidData, "Platform decoder ended before producing all accepted access units");
           phase_ = Phase::Failed;
@@ -364,9 +441,20 @@ template<class Output> void DecoderState<Output>::Process(std::uint64_t generati
         }
         PublishReordered(true);
         if (phase_ == Phase::Failed) return;
-        inflight_.clear();
-        output_.push_back(EndOfStream{});
         finish_sent_ = false;
+        if (!input_.empty() && input_.front().configuration) {
+          // A parameter change is an internal drain. Keep queued frames and the presentation clock.
+          lock.unlock();
+          auto closed = backend_->Close();
+          backend_.reset();
+          if (!closed.Succeeded()) {
+            cleanup_failure_ = closed.Error();
+            Fail(closed.Error(), generation);
+            return;
+          }
+          continue;
+        }
+        output_.push_back(EndOfStream{});
         eos_queued_ = true;
         wake_pending_ = true;
         return;
@@ -379,7 +467,9 @@ template<class Output> void DecoderState<Output>::Process(std::uint64_t generati
     {
       std::lock_guard lock(mutex_);
       if (generation != generation_ || (phase_ != Phase::Running && phase_ != Phase::Draining)) return;
-      if (!input_.empty()) {
+      if (!input_.empty() && input_.front().configuration) {
+        finish = !finish_sent_;
+      } else if (!input_.empty()) {
         const auto& next = input_.front();
         if (next.displays) credit = Reserve();
         waiting_credit_ = next.displays && !credit;

@@ -12,6 +12,7 @@ using emscripten::val;
 val Uint8(std::span<const std::byte> bytes) {
   return val(emscripten::typed_memory_view(bytes.size(), reinterpret_cast<const unsigned char*>(bytes.data()))).call<val>("slice");
 }
+
 Bytes Copy(const val& source) {
   Bytes bytes(source["length"].as<std::size_t>());
   val(emscripten::typed_memory_view(bytes.size(), reinterpret_cast<unsigned char*>(bytes.data()))).call<void>("set", source);
@@ -27,11 +28,13 @@ public:
     id_ = bridge_.call<unsigned>("open", options);
     return CodecResult<void>::Success();
   }
+
   CodecResult<bool> Ready() override {
     const auto error = ErrorText();
     if (!error.empty()) return CodecResult<bool>::Failure(Error(CodecErrorCode::Unsupported, error, "WebCodecs"));
     return CodecResult<bool>::Success(bridge_.call<bool>("ready", id_));
   }
+
   CodecResult<SubmitStatus> Submit(std::span<const std::byte> pcm, std::uint32_t samples, std::int64_t first_sample) override {
     const auto pts = MediaTimestamp{first_sample, config_.input.sample_rate}.Rescale(1000000);
     if (!pts || pts->ticks > 9007199254740991LL)
@@ -41,6 +44,7 @@ public:
     if (!error.empty()) return CodecResult<SubmitStatus>::Failure(Error(CodecErrorCode::PlatformFailure, error, "WebCodecs"));
     return CodecResult<SubmitStatus>::Success(accepted ? SubmitStatus::Accepted : SubmitStatus::WouldBlock);
   }
+
   CodecResult<std::optional<AudioEncoderBackendOutput>> Poll() override {
     using R = CodecResult<std::optional<AudioEncoderBackendOutput>>;
     const auto error = ErrorText();
@@ -65,17 +69,20 @@ public:
     EncodedPacket packet{Own(Copy(value["data"])), {static_cast<std::int64_t>(value["pts"].as<double>()), 1000000}, std::nullopt, std::nullopt, true};
     return R::Success(std::move(packet));
   }
+
   CodecResult<SubmitStatus> Finish() override {
     bridge_.call<void>("finish", id_);
     const auto error = ErrorText();
     if (!error.empty()) return CodecResult<SubmitStatus>::Failure(Error(CodecErrorCode::PlatformFailure, error, "WebCodecs.flush"));
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<void> Close() override {
     if (!id_) return CodecResult<void>::Success();
     const auto error = bridge_.call<std::string>("close", id_); id_ = 0;
     return error.empty() ? CodecResult<void>::Success() : CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, error, "WebCodecs.close"));
   }
+
 private:
   std::string ErrorText() { return bridge_.call<std::string>("error", id_); }
   val bridge_ = val::global("HuxerMediaAudioEncoder");
@@ -84,6 +91,7 @@ private:
   bool eos_ = false;
 };
 } // namespace
+
 std::unique_ptr<AudioEncoderBackend> MakeAudioEncoderBackend() { return std::make_unique<WebAudioEncoder>(); }
 
 namespace {
@@ -95,6 +103,14 @@ public:
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Web platform video requires the browser main thread"));
     config_ = config; config_.wakeup = {}; config_.cleanup_completed = {};
     auto options = val::object();
+    if (config.peak_bitrate)
+      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "WebCodecs has no peak bitrate control"));
+    options.set("realtime", config.realtime);
+    if (config.bitrate_mode != VideoBitrateMode::Automatic)
+      options.set("mode", std::string(config.bitrate_mode == VideoBitrateMode::Constant ? "constant" : "variable"));
+    if (config.acceleration != VideoAcceleration::Automatic)
+      options.set("acceleration", std::string(config.acceleration == VideoAcceleration::PreferHardware ?
+          "prefer-hardware" : "prefer-software"));
     options.set("width", config.input.width); options.set("height", config.input.height);
     options.set("rateNumerator", config.frame_rate_numerator); options.set("rateDenominator", config.frame_rate_denominator);
     options.set("bitrate", config.bitrate); options.set("keyInterval", config.key_frame_interval);
@@ -119,11 +135,13 @@ public:
     id_ = bridge_.call<unsigned>("open", options);
     return CodecResult<void>::Success();
   }
+
   CodecResult<bool> Ready() override {
     const auto error = ErrorText();
     return error.empty() ? CodecResult<bool>::Success(bridge_.call<bool>("ready", id_)) :
         CodecResult<bool>::Failure(Error(CodecErrorCode::Unsupported, error, "WebCodecs"));
   }
+
   CodecResult<SubmitStatus> Submit(const VideoFrame& frame) override {
     using R = CodecResult<SubmitStatus>;
     const auto duration = frame.duration ? frame.duration->Rescale(1000000) : std::optional<MediaTimestamp>{};
@@ -153,6 +171,7 @@ public:
     pending_frames_.erase(frame.pts.ticks);
     return R::Success(SubmitStatus::WouldBlock);
   }
+
   CodecResult<std::optional<VideoEncoderBackendOutput>> Poll() override {
     using R = CodecResult<std::optional<VideoEncoderBackendOutput>>;
     auto checked = Check();
@@ -184,21 +203,27 @@ public:
     return R::Success(EncodedPacket{Own(std::move(normalized).Value()),
         {pts, 1000000}, std::nullopt, std::nullopt, false});
   }
+
   CodecResult<void> RequestKeyFrame() override { bridge_.call<void>("requestKeyFrame", id_); return Check(); }
+
   CodecResult<void> FlushPending() override { bridge_.call<void>("progress", id_); return Check(); }
+
   CodecResult<SubmitStatus> Finish() override {
     bridge_.call<void>("finish", id_);
     auto result = Check();
     return result.Succeeded() ? CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted) : CodecResult<SubmitStatus>::Failure(result.Error());
   }
+
   CodecResult<void> Close() override {
     if (!id_) return CodecResult<void>::Success();
     const auto error = bridge_.call<std::string>("close", id_); id_ = 0;
     pending_frames_.clear();
     return error.empty() ? CodecResult<void>::Success() : CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, error, "WebCodecs.close"));
   }
+
 private:
   std::string ErrorText() { return bridge_.call<std::string>("error", id_); }
+
   CodecResult<void> Check() {
     const auto error = ErrorText();
     return error.empty() ? CodecResult<void>::Success() : CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, error, "WebCodecs"));
@@ -210,5 +235,6 @@ private:
   bool eos_ = false;
 };
 }
+
 std::unique_ptr<VideoEncoderBackend> MakeVideoEncoderBackend() { return std::make_unique<WebVideoEncoder>(); }
 } // namespace huxerui::media::detail

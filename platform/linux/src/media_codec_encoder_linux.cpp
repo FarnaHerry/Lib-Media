@@ -36,8 +36,6 @@ public:
     g_object_set(sink_, "sync", FALSE, "max-buffers", guint(1), "drop", FALSE,
         "enable-last-sample", FALSE, "wait-on-eos", FALSE, nullptr);
     g_object_set(encoder, "bitrate", gint(config.bitrate), nullptr);
-    gint bitrate = 0;
-    g_object_get(encoder, "bitrate", &bitrate, nullptr);
     auto* input = gst_caps_new_simple("audio/x-raw", "format", G_TYPE_STRING, GST_AUDIO_NE(S16),
         "layout", G_TYPE_STRING, "interleaved", "rate", G_TYPE_INT, gint(config.input.sample_rate),
         "channels", G_TYPE_INT, gint(config.input.ChannelCount()), nullptr);
@@ -48,13 +46,14 @@ public:
     gst_app_sink_set_caps(GST_APP_SINK(sink_), output);
     gst_caps_unref(input); gst_caps_unref(output);
     gst_bin_add_many(GST_BIN(pipeline_), source_, convert, encoder, parser, sink_, nullptr);
-    if (bitrate != gint(config.bitrate) || !gst_element_link_many(source_, convert, encoder, parser, sink_, nullptr))
+    if (!gst_element_link_many(source_, convert, encoder, parser, sink_, nullptr))
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "GStreamer rejected the AAC encoder configuration"));
     bus_ = gst_element_get_bus(pipeline_);
     if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
       return CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot start GStreamer AAC encoding"));
     return CodecResult<void>::Success();
   }
+
   CodecResult<SubmitStatus> Submit(std::span<const std::byte> pcm, std::uint32_t samples, std::int64_t first_sample) override {
     using R = CodecResult<SubmitStatus>;
     auto* source = GST_APP_SRC(source_);
@@ -77,6 +76,7 @@ public:
     if (status != GST_FLOW_OK) return R::Failure(Error(CodecErrorCode::PlatformFailure, "GStreamer rejected PCM input", gst_flow_get_name(status)));
     return R::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<std::optional<AudioEncoderBackendOutput>> Poll() override {
     using R = CodecResult<std::optional<AudioEncoderBackendOutput>>;
     if (pending_) { auto packet = std::move(pending_); pending_.reset(); return R::Success(std::move(*packet)); }
@@ -156,6 +156,7 @@ public:
     }
     return R::Success(std::move(packet));
   }
+
   CodecResult<SubmitStatus> Finish() override {
     const auto status = gst_app_src_end_of_stream(GST_APP_SRC(source_));
     if (status != GST_FLOW_OK)
@@ -163,6 +164,7 @@ public:
     finished_ = true;
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<void> Close() override {
     bool failed = false;
     if (pipeline_) {
@@ -186,6 +188,7 @@ private:
   bool finished_ = false, eos_ = false;
 };
 } // namespace
+
 std::unique_ptr<AudioEncoderBackend> MakeAudioEncoderBackend() { return std::make_unique<GstreamerAudioEncoder>(); }
 
 namespace {
@@ -195,6 +198,8 @@ public:
     config_ = config; config_.wakeup = {}; config_.cleanup_completed = {};
     const bool hevc = config.codec == CodecId::Hevc;
     const bool ten_bit = config.input.pixel_format == VideoPixelFormat::P010;
+    if (config.bitrate_mode == VideoBitrateMode::Constant || config.peak_bitrate)
+      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "GStreamer video supports average bitrate control only"));
     if (config.frame_rate_numerator > INT32_MAX || config.frame_rate_denominator > INT32_MAX)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "GStreamer frame-rate components exceed signed integer range"));
     GError* error = nullptr;
@@ -232,7 +237,7 @@ public:
       const auto options = "open-gop=0:scenecut=0:frame-threads=1:bframes=" + std::to_string(bframes);
       g_object_set(encoder_, "key-int-max", gint(config.key_frame_interval), "option-string", options.c_str(), nullptr);
     } else {
-      g_object_set(encoder_, "speed-preset", 3, "bframes", guint(bframes),
+      g_object_set(encoder_, "speed-preset", config.realtime ? 1 : 3, "bframes", guint(bframes),
           "b-adapt", TRUE, "rc-lookahead", 0, "sync-lookahead", 0, "threads", guint(1),
           "key-int-max", guint(config.key_frame_interval), "byte-stream", FALSE,
           "cabac", config.profile != H264Profile::Baseline, "dct8x8", config.profile == H264Profile::High, nullptr);
@@ -281,6 +286,7 @@ public:
       return CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot start GStreamer video encoding"));
     return CodecResult<void>::Success();
   }
+
   CodecResult<SubmitStatus> Submit(const VideoFrame& frame) override {
     using R = CodecResult<SubmitStatus>;
     auto* source = GST_APP_SRC(source_);
@@ -312,6 +318,7 @@ public:
     if (status != GST_FLOW_OK) return R::Failure(Error(CodecErrorCode::PlatformFailure, "GStreamer rejected video input", gst_flow_get_name(status)));
     return R::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<std::optional<VideoEncoderBackendOutput>> Poll() override {
     using R = CodecResult<std::optional<VideoEncoderBackendOutput>>;
     if (pending_) { auto value = std::move(*pending_); pending_.reset(); return R::Success(std::move(value)); }
@@ -378,17 +385,20 @@ public:
     }
     return R::Success(std::move(packet));
   }
+
   CodecResult<void> RequestKeyFrame() override {
     if (!gst_element_send_event(encoder_, gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0)))
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "GStreamer rejected the key-picture request"));
     return CodecResult<void>::Success();
   }
+
   CodecResult<SubmitStatus> Finish() override {
     const auto status = gst_app_src_end_of_stream(GST_APP_SRC(source_));
     if (status != GST_FLOW_OK) return CodecResult<SubmitStatus>::Failure(Error(CodecErrorCode::PlatformFailure, "GStreamer rejected video EOS", gst_flow_get_name(status)));
     finished_ = true;
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
+
   CodecResult<void> Close() override {
     bool failed = false;
     if (pipeline_) {
@@ -415,5 +425,6 @@ private:
   bool finished_ = false, eos_ = false;
 };
 }
+
 std::unique_ptr<VideoEncoderBackend> MakeVideoEncoderBackend() { return std::make_unique<GstreamerVideoEncoder>(); }
 } // namespace huxerui::media::detail

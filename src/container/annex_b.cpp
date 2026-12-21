@@ -1,4 +1,5 @@
 #include "annex_b.h"
+#include "mp4.h"
 
 #include "codec/encoder/format.h"
 #include "codec/hevc.h"
@@ -29,7 +30,7 @@ public:
       picture |= begins;
     }
     if (auto packet = video.Convert(nals.subspan(first), 1)) Add(std::move(*packet), nals[first].offset);
-    tracks.push_back({.id = 1, .kind = TrackKind::Video, .descriptions = {video.Description()}});
+    tracks.push_back({.id = 1, .kind = TrackKind::Video, .descriptions = video.Descriptions()});
     Complete();
   }
 };
@@ -87,15 +88,19 @@ unsigned AnnexBTrack::Type(ByteView nal) const {
     Fail(Unsupported, "Unsupported Annex B AVC NAL unit");
   return type;
 }
+
 bool AnnexBTrack::Picture(unsigned type) const {
   return codec_ == CodecId::Hevc ? type <= 31 : type == 1 || type == 5;
 }
+
 bool AnnexBTrack::Parameter(unsigned type) const {
   return codec_ == CodecId::Hevc ? type >= 32 && type <= 34 : type == 7 || type == 8;
 }
+
 bool AnnexBTrack::StartsPicture(ByteView nal) const {
   return Picture(Type(nal)) && (Number<std::uint8_t>(nal, codec_ == CodecId::Hevc ? 2 : 1) & 128);
 }
+
 bool AnnexBTrack::Prefix(ByteView nal) const {
   const auto type = Type(nal);
   return Parameter(type) || (codec_ == CodecId::Hevc ? type == 35 || type == 39 : type == 6 || type == 9);
@@ -108,13 +113,10 @@ std::optional<ContainerPacket> AnnexBTrack::Convert(std::span<const AnnexBNal> n
     const auto nal = entry.bytes;
     const auto type = Type(nal);
     if (Parameter(type)) {
-      const bool known = std::ranges::any_of(parameters_, [nal](const Bytes& bytes) { return std::ranges::equal(bytes, nal); });
-      if (!known) {
-        if (description_.codec != CodecId::Unknown)
-          Fail(Unsupported, "Annex B parameter sets changed during import");
-        if (parameters_.size() >= 64 || nal.size() > 65535)
-          Fail(ContainerErrorCode::LimitExceeded, "Annex B parameter sets exceed their limits");
-        parameters_.emplace_back(nal.begin(), nal.end());
+      try {
+        changed_ |= parameters_.Update(nal);
+      } catch (const std::invalid_argument& error) {
+        Fail(Invalid, error.what());
       }
       continue;
     }
@@ -123,7 +125,7 @@ std::optional<ContainerPacket> AnnexBTrack::Convert(std::span<const AnnexBNal> n
       if (StartsPicture(nal)) {
         if (picture) Fail(Unsupported, "Expected one picture per imported video access unit");
         picture = true;
-        key = codec_ == CodecId::Hevc ? type == 19 || type == 20 : type == 5;
+        key = codec_ == CodecId::Hevc ? type >= 16 && type <= 21 : type == 5;
       } else if (!picture) Fail(Invalid, "Annex B access unit starts inside a picture");
     }
     if (packet.size() > MaxContainerPacket - 4 || nal.size() > MaxContainerPacket - 4 - packet.size())
@@ -132,9 +134,11 @@ std::optional<ContainerPacket> AnnexBTrack::Convert(std::span<const AnnexBNal> n
     Append(packet, nal);
   }
   if (!picture) return {};
-  if (description_.codec == CodecId::Unknown) {
+  if (changed_ || descriptions_.empty()) {
+    if (!descriptions_.empty() && !key) Fail(Unsupported, "New video parameters require a random-access picture");
+    if (descriptions_.size() >= MaxMp4Descriptions) Fail(ContainerErrorCode::LimitExceeded, "Too many video configurations");
     Bytes parameters;
-    for (const auto& set : parameters_) {
+    for (const auto& set : parameters_.sets) {
       if (parameters.size() + set.size() + StartCode.size() > 65536)
         Fail(ContainerErrorCode::LimitExceeded, "Annex B configuration exceeds 64 KiB");
       Append(parameters, StartCode);
@@ -143,20 +147,97 @@ std::optional<ContainerPacket> AnnexBTrack::Convert(std::span<const AnnexBNal> n
     auto format = ReadAnnexBVideoFormat(parameters, codec_);
     if (!format.Succeeded()) Fail(Unsupported, format.Error().message);
     auto value = std::move(format).Value();
-    description_ = {.codec = codec_, .framing = PacketFraming::LengthPrefixedNals,
+    descriptions_.push_back({.codec = codec_, .framing = PacketFraming::LengthPrefixedNals,
         .initialization_data = std::move(value.initialization_data), .coded_width = value.width,
-        .coded_height = value.height, .visible = value.visible, .sample_entry = codec_ == CodecId::Hevc ? "hvc1" : "avc1"};
+        .coded_height = value.height, .visible = value.visible, .sample_entry = codec_ == CodecId::Hevc ? "hvc1" : "avc1"});
+    changed_ = false;
   }
-  return ContainerPacket{.track_id = track, .data = Own(std::move(packet)), .sync_sample = key};
+  return ContainerPacket{.track_id = track, .data = Own(std::move(packet)), .sync_sample = key,
+      .sample_description_index = static_cast<std::uint32_t>(descriptions_.size())};
 }
 
 bool AnnexBTrack::IsReordered(const ContainerPacket& packet) const {
-  const VideoEncodeFormat format{*description_.coded_width, *description_.coded_height, *description_.visible,
-      description_.initialization_data, codec_};
+  const auto& description = descriptions_.back();
+  const VideoEncodeFormat format{*description.coded_width, *description.coded_height, *description.visible,
+      description.initialization_data, codec_};
   const auto info = InspectVideoEncoderPacket({packet.data, packet.pts.value_or(MediaTimestamp{}), packet.dts, packet.duration,
       packet.sync_sample.value_or(false)}, format);
   if (!info.Succeeded()) Fail(Invalid, info.Error().message);
   return info->b_frame;
+}
+
+void ValidateAnnexB(std::span<const MediaTrack> tracks) {
+  if (tracks.size() != 1 || tracks.front().kind != TrackKind::Video || tracks.front().rotation != VideoRotation::None)
+    Fail(Unsupported, "Annex B requires one unrotated video track");
+  const auto& descriptions = tracks.front().descriptions;
+  for (const auto& description : descriptions) {
+    if ((description.codec != CodecId::Hevc && description.codec != CodecId::H264) ||
+        description.codec != descriptions.front().codec || description.framing != PacketFraming::LengthPrefixedNals)
+      Fail(Unsupported, "Annex B requires length-prefixed AVC or HEVC");
+    try {
+      NalParameters::Read(description.codec, description.initialization_data);
+    } catch (const std::invalid_argument& error) {
+      Fail(ContainerErrorCode::InvalidArgument, error.what());
+    }
+  }
+}
+
+namespace {
+class AnnexBWriter final : public ContainerWriter {
+public:
+  using ContainerWriter::ContainerWriter;
+
+  std::optional<std::uint32_t> Write(std::uint32_t, const ContainerPacket& packet) override {
+    const auto& description = tracks.front().descriptions.at(packet.sample_description_index - 1);
+    const auto codec = description.codec;
+    const bool hevc = codec == CodecId::Hevc;
+    const auto bytes = packet.data.AsBytes();
+    const bool boundary = index_ != packet.sample_description_index;
+    const auto& source = boundary ? description.initialization_data : record_;
+    const auto length = (Number<std::uint8_t>(source, hevc ? 21 : 4) & 3) + 1;
+    const bool key = hevc ? HevcRandomAccess(bytes, length, false, Invalid) : AvcIdr(bytes, length, Invalid);
+    if (boundary && !key) Fail(Invalid, "Annex B requires a random-access picture at each configuration boundary");
+    try {
+      auto update = ExtractParameters(codec, source, bytes);
+      if (!update.configuration.empty() && !key) Fail(Unsupported, "Video parameters changed outside random access");
+      if (!update.configuration.empty()) record_ = std::move(update.configuration);
+      else if (boundary) record_ = source;
+      index_ = packet.sample_description_index;
+      // Repeat the active parameter sets before each random-access picture, after any delimiter.
+      bool insert = key;
+      ByteView picture = update.picture;
+      while (!picture.empty()) {
+        unsigned size = 0;
+        for (auto byte : picture.first(length)) size = (size << 8) | std::to_integer<unsigned>(byte);
+        const auto nal = picture.subspan(length, size);
+        if (insert && (hevc ? HevcNalType(nal) != 35 : (Number<std::uint8_t>(nal) & 31) != 9)) {
+          const auto params = NalParameters::Read(codec, record_);
+          if (!params.Complete()) Fail(Invalid, "Random-access picture lacks parameter sets");
+          for (const auto& set : params.sets) { output.Write(StartCode); output.Write(set); }
+          insert = false;
+        }
+        output.Write(StartCode);
+        output.Write(nal);
+        picture = picture.subspan(length + size);
+      }
+      return {};
+    } catch (const std::invalid_argument& error) {
+      Fail(Invalid, error.what());
+    }
+  }
+
+  void Finish() override {
+    if (!index_) Fail(Invalid, "Annex B output requires a coded picture");
+  }
+
+private:
+  std::uint32_t index_ = 0;
+  Bytes record_;
+};
+}
+
+std::unique_ptr<ContainerWriter> OpenAnnexBWriter(ContainerOutput output, std::span<const MediaTrack> tracks) {
+  return std::make_unique<AnnexBWriter>(std::move(output), tracks);
 }
 
 std::unique_ptr<ContainerReader> OpenAnnexBReader(ContainerInput input, CodecId codec) {

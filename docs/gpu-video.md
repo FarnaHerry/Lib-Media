@@ -49,8 +49,6 @@ An Opaque decoder output slot is budgeted at four bytes per coded pixel. For lar
 
 ## Accessing a single frame as an SDK texture
 
-For a sized, display-oriented texture selected by PTS, see [Timeline thumbnail extraction](timeline-thumbnail-extraction.md).
-
 Include `<huxerui/media_codec.h>` and call `MakeExternalTexture(frame)` on an SDR frame with `VideoStorage::Platform`.
 On success it returns a `std::shared_ptr<huxerui::ExternalTexture>` with one frame already published. The texture
 remains usable after the input frame is released or the decoder is reset or closed. On macOS, iOS, Android,
@@ -77,6 +75,45 @@ On Web, create, use, and release platform codecs, frames, and textures on the br
 publishes a clone of the original browser frame without calling `VideoFrame.copyTo()` in Lib-Media. The browser
 selects the decoder implementation. Probe the codec configuration and release frames promptly so the browser can
 reuse its decoder surfaces. [WebCodecs decoder output](https://www.w3.org/TR/webcodecs/#dom-videodecoder-decode)
+
+## Sizing and cropping a frame
+
+Use `MakeExternalTexture(frame, options)` to create a texture at a specific size from an eight-bit SDR
+frame. This overload accepts CPU I420 or NV12 planes and supported platform images. Conversion is
+synchronous. To display a single picture, select it by presentation time before converting it and release
+unused frames promptly. Keep the selected frame's `pts` separately.
+
+```cpp
+auto result = MakeExternalTexture(frame, {
+    .width = 320,
+    .height = 240,
+    .fit = ImageFit::Cover,
+});
+```
+
+Both dimensions are in physical pixels, from 1 to 8192, subject to platform limits. The conversion uses
+the visible rectangle, pixel aspect ratio, and display rotation in `frame.format`. When reading from a
+container, account for the track's rotation and pixel aspect ratio in that format and intersect any clean
+aperture with the decoded visible rectangle.
+
+- `ImageFit::Contain` (default) centers the entire image and fills unused space with opaque black.
+  A 16:9 image in a 320 × 240 texture occupies 320 × 180 pixels with 30 pixels of padding above and below.
+- `ImageFit::Cover` fills the texture and crops equally from opposite edges. The same 16:9 image loses
+  its left and right edges while keeping the center in view.
+
+| Platform | How the texture is produced |
+| --- | --- |
+| Android | GLES samples the selected `AHardwareBuffer` into an RGBA target at the requested size. The SDK takes a GPU snapshot of that target. |
+| macOS and iOS | The texture retains the original pixel buffer when its geometry, clean aperture, and display size match. Otherwise Core Image renders into a BGRA pixel buffer using Metal. |
+| Windows | The D3D11 video processor renders a BGRA texture at the requested size. CPU frames produce a software `PixelTexture`. |
+| Linux | CPU conversion scales the decoded YUV image to RGBA and publishes it through the SDK's `GdkTexture`. |
+| Web | Matching geometry allows reuse of the browser frame. Otherwise the browser draws to a canvas at the requested size and publishes a new `VideoFrame`. Use the browser main thread. |
+
+The texture remains valid across decoder reset and close. Limit the number of retained textures because
+reusing a decoder image also keeps its output slot occupied. The
+[`media_video_texture_selection` regression](../tests/container_preview.cpp) checks presentation timestamps,
+texture dimensions, and lifetime. On Android it also checks that discarded frames trigger no GL draws and
+that texture creation avoids CPU pixel readback.
 
 ## Encoding a published SDK frame
 

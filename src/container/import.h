@@ -11,11 +11,14 @@ class IndexedImport : public ContainerReader {
 public:
   using ContainerReader::ContainerReader;
   std::optional<ContainerPacket> Read() override;
+
   std::optional<SeekPoint> Find(std::uint32_t id, MediaTimestamp time, SeekDirection direction, bool seek) override;
+
   std::optional<MediaPresentationRange> PresentationRange(std::size_t track) const override { return ranges_[track]; }
 
 protected:
   void Add(ContainerPacket packet, std::optional<std::uint64_t> offset = {});
+
   void Complete();
 
 private:
@@ -31,14 +34,26 @@ private:
 };
 
 std::optional<CodecId> LooksLikeAnnexB(ByteView prefix);
+
 bool LooksLikeMpegTs(ByteView prefix);
+
 std::optional<ContainerFormat> LooksLikeSubtitle(ByteView prefix);
+
+void ValidateAnnexB(std::span<const MediaTrack> tracks);
+
+std::unique_ptr<ContainerWriter> OpenAnnexBWriter(ContainerOutput output, std::span<const MediaTrack> tracks);
+
 std::unique_ptr<ContainerReader> OpenAnnexBReader(ContainerInput input, CodecId codec);
+
 std::unique_ptr<ContainerReader> OpenMpegTsReader(ContainerInput input);
+
 std::unique_ptr<ContainerReader> OpenAviReader(ContainerInput input);
+
 std::unique_ptr<ContainerReader> OpenSubtitleReader(ContainerInput input, ContainerFormat format);
+
 std::unique_ptr<ContainerWriter> OpenSubtitleWriter(ContainerOutput output, std::span<const MediaTrack> tracks,
                                                     ContainerFormat format);
+
 void ValidateSubtitle(std::span<const MediaTrack> tracks, ContainerFormat format);
 
 } // namespace huxerui::media::detail

@@ -7,10 +7,12 @@ namespace huxerui::media::detail {
 CodecError Error(CodecErrorCode code, std::string message, std::string platform) {
   return {code, std::move(message), std::move(platform)};
 }
+
 BufferReference Own(Bytes bytes) {
   auto owner = std::make_shared<Bytes>(std::move(bytes));
   return BufferReference(*owner, owner);
 }
+
 CodecResult<AacConfig> ParseAac(std::span<const std::byte> bytes) {
   using R = CodecResult<AacConfig>;
   if (bytes.size() != 2) return R::Failure(Error(CodecErrorCode::Unsupported, "AAC-LC requires a two-byte AudioSpecificConfig"));
@@ -21,7 +23,8 @@ CodecResult<AacConfig> ParseAac(std::span<const std::byte> bytes) {
     return R::Failure(Error(CodecErrorCode::Unsupported, "Only 1024-sample AAC-LC mono/stereo is supported"));
   return R::Success({rates[rate], channels});
 }
-CodecResult<AvcConfig> ParseAvc(std::span<const std::byte> bytes) {
+
+CodecResult<AvcConfig> ParseAvc(std::span<const std::byte> bytes, bool in_band) {
   using R = CodecResult<AvcConfig>;
   auto invalid = [] { return R::Failure(Error(CodecErrorCode::InvalidArgument, "Malformed AVCDecoderConfigurationRecord")); };
   auto u = [&](std::size_t i) { return std::to_integer<unsigned>(bytes[i]); };
@@ -32,7 +35,7 @@ CodecResult<AvcConfig> ParseAvc(std::span<const std::byte> bytes) {
   if (result.length_size == 3) return invalid();
   std::size_t position = 6;
   auto read = [&](unsigned count, unsigned type) {
-    if (!count) return false;
+    if (!count) return in_band;
     for (unsigned i = 0; i < count; ++i) {
       if (position + 2 > bytes.size()) return false;
       const auto size = (u(position) << 8) | u(position + 1);
@@ -53,15 +56,18 @@ CodecResult<AvcConfig> ParseAvc(std::span<const std::byte> bytes) {
   }
   return R::Success(std::move(result));
 }
+
 bool IsProRes4444(std::string_view entry) {
   return entry == "ap4h" || entry == "ap4x";
 }
+
 std::uint32_t ProResCodecType(std::string_view entry) {
   if (entry.empty()) return Tag("apcn");
   if (entry == "apco" || entry == "apcs" || entry == "apcn" || entry == "apch" || IsProRes4444(entry))
     return Tag(entry);
   return 0;
 }
+
 CodecResult<void> ValidateProResFrame(ByteView bytes, std::uint32_t width, std::uint32_t height, bool chroma444) {
   using R = CodecResult<void>;
   if (bytes.size() < 36 || Number<std::uint32_t>(bytes) != bytes.size() || Number<std::uint32_t>(bytes, 4) != Tag("icpf"))

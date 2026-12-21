@@ -39,6 +39,29 @@ async function run() {
     const env = environment({VideoEncoder: undefined}), id = env.api.open(options);
     assert.match(env.api.error(id), /unavailable/); env.api.close(id);
   }
+  {
+    const env = environment();
+    const id = await ready(env, {...options, width: 1920, height: 16, profile: 77, maxB: null,
+      bitrate: 64000, mode: 'variable', realtime: true, acceleration: 'prefer-software'});
+    const config = env.encoders[0].config;
+    assert.equal(config.codec, 'avc1.4d001f');
+    assert.equal(config.bitrateMode, 'variable');
+    assert.equal(config.hardwareAcceleration, 'prefer-software');
+    assert.equal(config.latencyMode, 'realtime');
+    env.api.close(id);
+  }
+  {
+    const env = environment();
+    const id = env.api.open({...options, hevc: true, maxB: null, width: 1920, height: 1080,
+      mode: 'constant', bitrate: 25000000});
+    const probe = env.probes.shift();
+    assert.equal(probe.config.codec, 'hvc1.1.6.H120.B0');
+    probe.resolve({supported: true, config: {...probe.config, bitrateMode: 'variable'}});
+    await turn();
+    assert.equal(env.api.ready(id), false);
+    assert.match(env.api.error(id), /support/);
+    env.api.close(id);
+  }
   for (const profile of [77, 100]) for (const maxB of [0, 1, 2]) {
     const env = environment(), id = env.api.open({...options, profile, maxB});
     assert.match(env.api.error(id), /numeric B-picture/); assert.equal(env.probes.length, 0); env.api.close(id);

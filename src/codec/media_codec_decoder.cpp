@@ -44,13 +44,17 @@ struct ProbeState : std::enable_shared_from_this<ProbeState> {
     worker->Schedule(delay);
 #endif
   }
+
   void Run() {
     auto result = CodecResult<void>::Success();
     try {
       if (!backend) {
         const auto valid = detail::ValidateConfig(config);
         if (!valid.Succeeded()) result = CodecResult<void>::Failure(valid.Error());
-        else {
+        else if (auto prepared = detail::PrepareDecoder(config); !prepared.Succeeded() || !prepared.Value()) {
+          result = CodecResult<void>::Failure(prepared.Succeeded() ?
+              detail::Error(CodecErrorCode::Unsupported, "A platform probe requires complete video parameter sets") : prepared.Error());
+        } else {
           const auto* audio = std::get_if<AudioDecoderConfig>(&config);
           backend = audio ? AudioBackend(*audio)() : VideoBackend(std::get<VideoDecoderConfig>(config))();
           result = backend->Open(config);
@@ -91,52 +95,73 @@ template<class Config> void ProbeConfig(const Config& config, std::function<void
 #endif
   probe->Schedule();
 }
+
 template<class T> CodecResult<T> Closed() {
   return CodecResult<T>::Failure(detail::Error(CodecErrorCode::Closed, "Decoder handle has no session"));
 }
 } // namespace
+
 AudioDecoder::AudioDecoder(std::shared_ptr<detail::DecoderState<AudioDecodeOutput>> state) : state_(std::move(state)) {}
 AudioDecoder::AudioDecoder(AudioDecoder&&) noexcept = default;
+
 AudioDecoder& AudioDecoder::operator=(AudioDecoder&& other) noexcept {
   if (this != &other) { Close(); state_ = std::move(other.state_); }
   return *this;
 }
+
 AudioDecoder::~AudioDecoder() { Close(); }
+
 CodecResult<AudioDecoder> AudioDecoder::Create(const AudioDecoderConfig& config) {
   auto state = detail::DecoderState<AudioDecodeOutput>::Create(PlatformAudioConfig(config), AudioBackend(config));
   if (!state.Succeeded()) return CodecResult<AudioDecoder>::Failure(state.Error());
   return CodecResult<AudioDecoder>::Success(AudioDecoder(std::move(state).Value()));
 }
+
 void AudioDecoder::Probe(const AudioDecoderConfig& config, std::function<void(CodecResult<void>)> completion) {
   ProbeConfig(PlatformAudioConfig(config), std::move(completion));
 }
+
 CodecResult<SubmitStatus> AudioDecoder::TrySubmit(const EncodedPacket& packet) { return state_ ? state_->Submit(packet) : Closed<SubmitStatus>(); }
+
 CodecResult<std::optional<AudioDecodeOutput>> AudioDecoder::TryRead() { return state_ ? state_->Read() : Closed<std::optional<AudioDecodeOutput>>(); }
+
 CodecResult<void> AudioDecoder::Finish() { return state_ ? state_->Finish() : Closed<void>(); }
+
 CodecResult<void> AudioDecoder::Reset() { return state_ ? state_->Reset() : Closed<void>(); }
+
 void AudioDecoder::Close() noexcept { if (state_) state_->Close(); }
 
 VideoDecoder::VideoDecoder(std::shared_ptr<detail::DecoderState<VideoDecodeOutput>> state) : state_(std::move(state)) {}
 VideoDecoder::VideoDecoder(VideoDecoder&&) noexcept = default;
+
 VideoDecoder& VideoDecoder::operator=(VideoDecoder&& other) noexcept {
   if (this != &other) { Close(); state_ = std::move(other.state_); }
   return *this;
 }
+
 VideoDecoder::~VideoDecoder() { Close(); }
+
 CodecResult<VideoDecoder> VideoDecoder::Create(const VideoDecoderConfig& config) {
   return detail::VideoDecoderAccess::Create(config, VideoBackend(config));
 }
+
 CodecResult<VideoDecoder> detail::VideoDecoderAccess::Create(const VideoDecoderConfig& config, BackendFactory factory) {
   auto state = DecoderState<VideoDecodeOutput>::Create(config, std::move(factory));
   if (!state.Succeeded()) return CodecResult<VideoDecoder>::Failure(state.Error());
   return CodecResult<VideoDecoder>::Success(VideoDecoder(std::move(state).Value()));
 }
+
 void VideoDecoder::Probe(const VideoDecoderConfig& config, std::function<void(CodecResult<void>)> completion) {
   ProbeConfig(config, std::move(completion));
 }
+
 CodecResult<SubmitStatus> VideoDecoder::TrySubmit(const EncodedPacket& packet) { return state_ ? state_->Submit(packet) : Closed<SubmitStatus>(); }
+
 CodecResult<std::optional<VideoDecodeOutput>> VideoDecoder::TryRead() { return state_ ? state_->Read() : Closed<std::optional<VideoDecodeOutput>>(); }
+
 CodecResult<void> VideoDecoder::Finish() { return state_ ? state_->Finish() : Closed<void>(); }
+
 CodecResult<void> VideoDecoder::Reset() { return state_ ? state_->Reset() : Closed<void>(); }
+
 void VideoDecoder::Close() noexcept { if (state_) state_->Close(); }
 } // namespace huxerui::media

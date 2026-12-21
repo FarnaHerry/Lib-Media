@@ -38,13 +38,13 @@ struct MediaTimestamp {
   /// @param scale Positive number of ticks per second in the result.
   /// @return The nearest timestamp at scale, rounding ties away from zero. Returns std::nullopt if either
   /// timescale is zero or the rounded tick count would overflow std::int64_t.
-  [[nodiscard]] std::optional<MediaTimestamp> Rescale(std::uint32_t scale) const noexcept;
+  std::optional<MediaTimestamp> Rescale(std::uint32_t scale) const noexcept;
 
   /// @brief Compares two exact times without rounding them to a common tick rate.
   /// @param other Time on the same timeline, or another duration when comparing durations.
   /// @return -1 if this time is earlier or shorter, 0 if equal, and 1 if later or longer.
   /// Returns std::nullopt when either timescale is zero.
-  [[nodiscard]] std::optional<int> Compare(MediaTimestamp other) const noexcept;
+  std::optional<int> Compare(MediaTimestamp other) const noexcept;
 
   /// @brief Tests equality of the exact rational values, including equivalent fractions with different timescales.
   /// @param other Time to compare with this value.
@@ -99,7 +99,7 @@ struct AudioFormat {
 
   /// @brief Derives the number of channels from channel_layout.
   /// @return The number of speaker positions, or zero for an unrecognized layout value.
-  [[nodiscard]] std::uint32_t ChannelCount() const noexcept;
+  std::uint32_t ChannelCount() const noexcept;
 
   /// @brief Speaker positions as a WAVE extensible mask, with channels ordered by ascending bit position.
   /// @return Zero for an unrecognized layout value.
@@ -111,7 +111,7 @@ struct AudioFormat {
 
   /// @brief Derives the byte width of one channel sample from sample_format.
   /// @return Two for S16, four for F32, or zero for an unrecognized representation value.
-  [[nodiscard]] std::uint32_t BytesPerSample() const noexcept;
+  std::uint32_t BytesPerSample() const noexcept;
 
   /// @brief Compares all four PCM format fields.
   /// @return True if the rate, sample representation, packing, and channel layout are equal, otherwise false.
@@ -186,7 +186,7 @@ struct EncodedPacket {
   /// Optional nonnegative duration with a positive timescale. An absent duration and a zero duration are distinct.
   std::optional<MediaTimestamp> duration;
   /// Marks a random-access unit. Set it on the first video packet after Create() or Reset() and supply an
-  /// IDR, VP8/VP9/AV1 key frame, or an independently decodable ProRes frame.
+  /// AVC IDR, HEVC IDR/CRA/BLA, VP8/VP9/AV1 key frame, or an independently decodable ProRes frame.
   /// AudioEncoder and ProRes output always set this flag. H.264 and HEVC output set it on IDR pictures.
   bool key_frame = false;
 };
@@ -214,7 +214,7 @@ struct AudioFrame {
 
   /// @brief Computes the exact duration from sample_count and format.sample_rate.
   /// @return MediaTimestamp{sample_count, format.sample_rate}. A zero sample rate produces an invalid timescale.
-  [[nodiscard]] MediaTimestamp Duration() const noexcept { return {sample_count, format.sample_rate}; }
+  MediaTimestamp Duration() const noexcept { return {sample_count, format.sample_rate}; }
 
   /// @brief Checks the PCM format, timing, and addressable sample range of each plane.
   ///
@@ -223,7 +223,7 @@ struct AudioFrame {
   /// times the number of channels in that plane. This calculation must fit in std::size_t. Extra bytes after the
   /// samples are allowed.
   /// @return True if the format, sample count, PTS, plane count, alignment, and sizes satisfy those requirements.
-  [[nodiscard]] bool Validate() const noexcept;
+  bool Validate() const noexcept;
 };
 
 /// @brief Pixel layout of a video frame.
@@ -365,7 +365,7 @@ struct VideoFormat {
   /// @return True if coded dimensions and aspect terms are positive, the nonempty crop fits in the coded image,
   /// and all enum fields have recognized values. Unknown color metadata is valid. Use VideoFrame::Validate()
   /// to also check the planes against this description.
-  [[nodiscard]] bool Validate() const noexcept;
+  bool Validate() const noexcept;
 
   /// @brief Compares all geometry, layout, and presentation fields, including the stored aspect ratio terms.
   /// @return True if all stored format fields are equal, otherwise false.
@@ -430,7 +430,7 @@ struct VideoFrame {
   /// The luma plane covers the coded dimensions. Chroma follows the dimensions in VideoPixelFormat.
   /// Each row must fit its samples and each range must cover the last sample without size or offset overflow.
   /// @return True if format and timing are valid and the CPU planes or platform image fit the coded layout.
-  [[nodiscard]] bool Validate() const noexcept;
+  bool Validate() const noexcept;
 
 private:
   friend struct detail::VideoFrameAccess;

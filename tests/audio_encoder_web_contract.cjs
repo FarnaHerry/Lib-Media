@@ -37,6 +37,13 @@ async function ready(env) {
 }
 async function run() {
   const env = environment();
+  const adjusted = env.api.open(options);
+  const request = env.probes.shift();
+  request.resolve({supported: true, config: {...request.config, bitrate: 126000}});
+  await turn();
+  assert.equal(env.api.ready(adjusted), true);
+  assert.equal(env.encoders.pop().config.bitrate, options.bitrate);
+  env.api.close(adjusted);
   const canceled = env.api.open(options); const pending = env.probes.shift();
   assert.equal(pending.config.aac.format, 'aac');
   assert.equal(env.api.close(canceled), '');

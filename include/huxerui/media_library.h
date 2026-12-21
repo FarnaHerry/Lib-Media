@@ -119,7 +119,7 @@ struct MediaLibraryCapabilities {
   /// @brief Tests whether this snapshot supports platform image/video selection.
   /// @return True when max_selection_count is positive; false when it is zero. This derived query does not grant
   /// broad library access, reserve presentation, or guarantee that a subsequent selection succeeds.
-  [[nodiscard]] bool CanPick() const noexcept { return max_selection_count > 0; }
+  bool CanPick() const noexcept { return max_selection_count > 0; }
 };
 
 /// Identifies the primary media representation of a library asset.

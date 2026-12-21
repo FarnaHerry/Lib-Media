@@ -2164,6 +2164,7 @@ void MatroskaLacing(const fs::path& path, bool corrupt) {
   Check(point.Succeeded() && point.Value() && point.Value()->presentation_time == MediaTimestamp{0, 1},
         "Matroska scan missed the laced track's first Block");
 }
+
 void ImportExtensions(const fs::path& directory) {
   const auto fixtures = fs::path(MEDIA_FIXTURES) / "container";
   struct ImportCase { const char* input; ContainerFormat source, target; CodecId video; };
@@ -2171,6 +2172,8 @@ void ImportExtensions(const fs::path& directory) {
       {"import-avc-aac.ts", ContainerFormat::MpegTs, ContainerFormat::Mp4, CodecId::H264},
       {"import-hevc-aac.ts", ContainerFormat::MpegTs, ContainerFormat::Mp4, CodecId::Hevc},
       {"import-avc-pcm.avi", ContainerFormat::Avi, ContainerFormat::Mov, CodecId::H264},
+      {"inband-avc3.mp4", ContainerFormat::Mp4, ContainerFormat::Mp4, CodecId::H264},
+      {"inband-hev1.mp4", ContainerFormat::Mp4, ContainerFormat::Mp4, CodecId::Hevc},
       {"import-avc.h264", ContainerFormat::AnnexB, ContainerFormat::Mp4, CodecId::H264},
       {"import-hevc.h265", ContainerFormat::AnnexB, ContainerFormat::Mp4, CodecId::Hevc},
       {"preview-av1.mp4", ContainerFormat::Mp4, ContainerFormat::Mp4, CodecId::Av1},
@@ -2207,6 +2210,32 @@ void ImportExtensions(const fs::path& directory) {
       const auto point = Take(source.Seek(video->id, target, SeekDirection::AtOrBefore));
       Check(point && point->presentation_time.Compare(target) <= 0, "Import could not seek to a key picture");
     }
+    const bool in_band = entry.source == ContainerFormat::Mp4 && entry.video != CodecId::Av1;
+    if (entry.source == ContainerFormat::AnnexB || in_band) {
+      auto raw = *video;
+      raw.edits.clear();
+      raw.descriptions.front().pixel_aspect_ratio.reset();
+      raw.descriptions.front().video_extensions.clear();
+      const auto elementary = directory / ("elementary-" + std::to_string(test));
+      auto writer = Take(MediaMuxer::Open(Output(elementary), ContainerFormat::AnnexB, std::span(&raw, 1)));
+      for (const auto& picture : images) Check(!Take(writer.TryWrite(picture)), "Annex B requested another track");
+      Take(writer.Finish());
+      auto stream = Take(MediaDemuxer::Open(Take(Path(elementary).OpenRandomAccess())));
+      const auto raw_tracks = stream.Tracks();
+      const auto& descriptions = raw_tracks.front().descriptions;
+      const bool change = in_band && entry.video == CodecId::H264;
+      Check(stream.Format() == ContainerFormat::AnnexB && descriptions.size() == (change ? 2 : 1) &&
+            descriptions.front().codec == entry.video, "Annex B did not preserve configuration boundaries");
+      std::size_t index = 0;
+      while (auto sample = ReadPacket(stream)) {
+        Check(index < images.size() && !sample->pts && !sample->dts && sample->sync_sample == images[index].sync_sample &&
+              sample->sample_description_index == (change && index >= 12 ? 2 : 1), "Annex B changed an access unit");
+        if (!in_band)
+          Check(std::ranges::equal(sample->data.AsBytes(), images[index].data.AsBytes()), "Annex B changed a picture");
+        ++index;
+      }
+      Check(index == images.size(), "Annex B lost a picture");
+    }
     const auto path = directory / ("import-copy-" + std::to_string(test));
     const auto layout = entry.video == CodecId::Av1 ? ContainerLayout::Fragmented : ContainerLayout::Default;
     auto mux = Take(MediaMuxer::Open(Output(path), entry.target, tracks, {.layout = layout}));
@@ -2228,6 +2257,13 @@ void ImportExtensions(const fs::path& directory) {
     Take(mux.Finish());
     auto copied = Take(MediaDemuxer::Open(Take(Path(path).OpenRandomAccess())));
     Check(copied.Format() == entry.target && copied.Layout() == layout, "Import remux wrote the wrong format");
+    if (in_band) {
+      const auto copied_tracks = copied.Tracks();
+      const auto& description = copied_tracks.front().descriptions.front();
+      Check(description.sample_entry == video->descriptions.front().sample_entry &&
+            description.initialization_data == video->descriptions.front().initialization_data,
+            "MP4 copy changed an in-band sample entry or its configuration");
+    }
     std::ranges::fill(positions, 0);
     Bytes pcm;
     while (const auto packet = ReadPacket(copied)) {
@@ -2243,6 +2279,7 @@ void ImportExtensions(const fs::path& directory) {
       const auto& original = packets[index][positions[index]++];
       Check(std::ranges::equal(packet->data.AsBytes(), original.data.AsBytes()) &&
             packet->duration == original.duration, "Import remux changed a packet or its duration");
+      if (in_band) Check(packet->pts == original.pts && packet->dts == original.dts, "MP4 copy changed video timing");
     }
     for (std::size_t i = 0; i < tracks.size(); ++i) {
       if (entry.source == ContainerFormat::Avi && tracks[i].kind == TrackKind::Audio) {

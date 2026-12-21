@@ -55,9 +55,9 @@ unsigned HevcNalLength(ByteView config, bool hvc1, ContainerErrorCode error) {
   }
 }
 
-bool HevcIdr(ByteView bytes, unsigned length_size, bool hvc1, ContainerErrorCode error) {
+bool HevcRandomAccess(ByteView bytes, unsigned length_size, bool hvc1, ContainerErrorCode error) {
   try {
-    return IsHevcIdr(bytes, length_size, hvc1, false);
+    return InspectHevc(bytes, length_size, hvc1, false).RandomAccess();
   } catch (const std::invalid_argument& failure) {
     Fail(error, failure.what());
   }

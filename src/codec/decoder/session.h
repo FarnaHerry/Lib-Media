@@ -9,10 +9,15 @@ namespace huxerui::media::detail {
 template<class Output> class DecoderState : public std::enable_shared_from_this<DecoderState<Output>> {
 public:
   static CodecResult<std::shared_ptr<DecoderState>> Create(DecoderConfig config, BackendFactory factory = MakeDecoderBackend);
+
   CodecResult<SubmitStatus> Submit(const EncodedPacket& packet);
+
   CodecResult<std::optional<Output>> Read();
+
   CodecResult<void> Finish();
+
   CodecResult<void> Reset();
+
   void Close() noexcept;
 private:
   enum class Phase { Starting, Running, Resetting, Draining, Ended, Failed, Closed };
@@ -30,7 +35,11 @@ private:
     ~Credit();
   };
   struct Input { EncodedPacket packet; std::shared_ptr<Credit> credit; };
-  struct PendingInput { EncodedPacket packet; bool displays; };
+  struct PendingInput {
+    EncodedPacket packet;
+    bool displays;
+    std::shared_ptr<const Bytes> configuration;
+  };
   struct RetiredQueues {
     std::deque<PendingInput> input;
     std::deque<Input> inflight;
@@ -38,15 +47,25 @@ private:
     std::vector<DecodedFrame> reordered;
   };
   DecoderState(DecoderConfig config, std::size_t frame_bytes, BackendFactory factory);
+
   void ScheduleLocked(unsigned delay = 0);
+
   void Run(bool credit_available = false);
+
   void Process(std::uint64_t generation);
+
   void Fail(CodecError error, std::uint64_t generation);
+
   void Cleanup();
+
   void Notify();
+
   void Publish(DecodedFrame frame, std::uint64_t generation);
+
   void PublishReordered(bool all);
+
   RetiredQueues ClearQueues();
+
 #ifdef __EMSCRIPTEN__
   void CreditAvailable();
   bool scheduled_ = false;
@@ -54,7 +73,9 @@ private:
   std::shared_ptr<MediaWorker> worker_;
 #endif
   std::shared_ptr<Credit> Reserve();
+
   std::shared_ptr<Credit> ReserveInput(std::size_t bytes);
+
   CodecError StateError() const;
   std::mutex mutex_;
   DecoderConfig config_;
@@ -66,6 +87,8 @@ private:
   Phase phase_ = Phase::Starting;
   std::uint64_t generation_ = 0, backend_generation_ = 0;
   bool waiting_credit_ = false;
+  bool deferred_open_ = false, reopening_ = false, suppress_rasl_ = false;
+  std::shared_ptr<const Bytes> submitted_configuration_;
   bool wake_pending_ = false, cleaned_ = false, finish_sent_ = false, eos_queued_ = false, needs_key_ = true;
   std::optional<CodecError> failure_, cleanup_failure_;
   std::unique_ptr<DecoderBackend> backend_;

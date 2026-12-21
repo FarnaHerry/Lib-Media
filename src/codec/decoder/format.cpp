@@ -24,17 +24,20 @@ public:
       zeros = value == 0 ? zeros + 1 : 0;
     }
   }
+
   unsigned Read(unsigned count) {
     if (count > 32 || count > bytes_.size() * 8 - position_) throw std::invalid_argument("Truncated AVC SPS");
     unsigned value = 0;
     for (unsigned i = 0; i < count; ++i, ++position_) value = (value << 1) | ((bytes_[position_ / 8] >> (7 - position_ % 8)) & 1);
     return value;
   }
+
   unsigned Unsigned() {
     unsigned zeros = 0;
     while (!Read(1)) if (++zeros > 30) throw std::invalid_argument("AVC Exp-Golomb value exceeds supported range");
     return ((1u << zeros) - 1) + Read(zeros);
   }
+
   int Signed() { const auto value = Unsigned(); return value & 1 ? int((value + 1) / 2) : -int(value / 2); }
 private:
   std::vector<unsigned char> bytes_;
@@ -216,6 +219,7 @@ CodecResult<Bytes> AnnexB(const EncodedPacket& packet, unsigned length_size) {
   }
   return CodecResult<Bytes>::Success(std::move(result));
 }
+
 CodecResult<unsigned> Vp9Level(std::span<const std::byte> bytes) {
   using R = CodecResult<unsigned>;
   unsigned level = 0, seen = 0;
@@ -280,7 +284,7 @@ CodecResult<bool> Vp9PacketDisplays(std::span<const std::byte> bytes) {
   return R::Success(visible);
 }
 
-CodecResult<bool> ValidatePacket(const EncodedPacket& packet, const DecoderConfig& config, bool needs_key) {
+CodecResult<bool> ValidatePacket(const EncodedPacket& packet, const DecoderConfig& config, bool needs_key, NalSample* sample) {
   using R = CodecResult<bool>;
   auto invalid = [](const char* text) { return R::Failure(Error(CodecErrorCode::InvalidData, text)); };
   if (packet.data.AsBytes().empty() || !packet.pts.Rescale(1000000)
@@ -333,16 +337,23 @@ CodecResult<bool> ValidatePacket(const EncodedPacket& packet, const DecoderConfi
     if (video->codec == CodecId::Hevc) {
       const auto length = (std::to_integer<unsigned>(video->initialization_data[21]) & 3u) + 1;
       try {
-        const bool idr = IsHevcIdr(packet.data.AsBytes(), length, true, true);
-        if (needs_key && (!packet.key_frame || !idr))
-          return invalid("HEVC requires an IDR access unit after creation/reset");
+        const auto picture = InspectHevc(packet.data.AsBytes(), length, false, true);
+        if (needs_key && (!packet.key_frame || !picture.RandomAccess()))
+          return invalid("HEVC requires a marked IDR, CRA or BLA after creation/reset");
+        if (sample) {
+          sample->random_access = picture.RandomAccess();
+          sample->headers = picture.parameter_sets;
+          sample->rasl = picture.type == 8 || picture.type == 9;
+          sample->leading = picture.type >= 6 && picture.type <= 9;
+          sample->suppress_rasl = picture.type == 21 || (picture.type >= 16 && picture.type <= 18);
+        }
       } catch (const std::invalid_argument& error) {
         return invalid(error.what());
       }
       return R::Success(true);
     }
-    const auto parsed = ParseAvc(video->initialization_data);
-    const auto length = parsed->length_size;
+    if (video->initialization_data.size() < 7) return invalid("Missing AVC configuration");
+    const auto length = (std::to_integer<unsigned>(video->initialization_data[4]) & 3u) + 1;
     auto bytes = packet.data.AsBytes();
     bool idr = false, picture = false;
     for (std::size_t i = 0; i < bytes.size();) {
@@ -353,6 +364,7 @@ CodecResult<bool> ValidatePacket(const EncodedPacket& packet, const DecoderConfi
       const auto type = std::to_integer<unsigned>(bytes[i]) & 31;
       if (type == 5) idr = true;
       if (type == 1 || type == 5) picture = true;
+      if (sample && (type == 7 || type == 8)) sample->headers = true;
       if (type == 7) {
         AvcConfig update{length, {Bytes(bytes.begin() + i, bytes.begin() + i + size)}};
         const auto supported = ValidateSps(update, video->width, video->height);
@@ -361,11 +373,37 @@ CodecResult<bool> ValidatePacket(const EncodedPacket& packet, const DecoderConfi
       if (!type || type > 12 || (std::to_integer<unsigned>(bytes[i]) & 128)) return invalid("Unsupported AVC NAL type");
       i += size;
     }
+    if (sample) sample->random_access = idr;
     if (!picture) return invalid("AVC access unit contains no picture");
     if (needs_key && (!packet.key_frame || !idr)) return invalid("AVC requires an IDR access unit after creation/reset");
   }
   return R::Success(true);
 }
+
+CodecResult<bool> PrepareDecoder(DecoderConfig& config) {
+  using R = CodecResult<bool>;
+  auto* video = std::get_if<VideoDecoderConfig>(&config);
+  if (!video || (video->codec != CodecId::H264 && video->codec != CodecId::Hevc)) return R::Success(true);
+  try {
+    auto& record = video->initialization_data;
+    const auto parameters = NalParameters::Read(video->codec, record);
+    if (!parameters.Complete()) return R::Success(false);
+    if (parameters.hevc) {
+      // The platform gets a private, complete record after extracting in-band headers.
+      for (std::size_t offset = 23; offset < record.size();) {
+        const auto type = std::to_integer<unsigned>(record[offset]) & 63;
+        if (type >= 32 && type <= 34) record[offset] |= std::byte{0x80};
+        const auto count = Number<std::uint16_t>(record, offset + 1);
+        offset += 3;
+        for (unsigned j = 0; j < count; ++j) offset += 2 + Number<std::uint16_t>(record, offset);
+      }
+    }
+    return R::Success(true);
+  } catch (const std::invalid_argument& error) {
+    return R::Failure(Error(CodecErrorCode::InvalidArgument, error.what()));
+  }
+}
+
 CodecResult<std::size_t> ValidateConfig(const DecoderConfig& config) {
   using R = CodecResult<std::size_t>;
   std::size_t frame_bytes = 0, minimum = 4;
@@ -377,6 +415,8 @@ CodecResult<std::size_t> ValidateConfig(const DecoderConfig& config) {
     const auto& video = std::get<VideoDecoderConfig>(config);
     if (!video.width || !video.height || video.width > 8192 || video.height > 8192)
       return R::Failure(Error(CodecErrorCode::InvalidArgument, "Video dimensions must be in 1..8192"));
+    if (!ValidAcceleration(video.acceleration))
+      return R::Failure(Error(CodecErrorCode::InvalidArgument, "Unknown decoder acceleration preference"));
     const bool platform_storage = video.output_storage == VideoStorage::Platform;
     if (video.output_storage != VideoStorage::Cpu && !platform_storage)
       return R::Failure(Error(CodecErrorCode::InvalidArgument, "Invalid video decoder storage"));
@@ -384,18 +424,25 @@ CodecResult<std::size_t> ValidateConfig(const DecoderConfig& config) {
       return R::Failure(Error(CodecErrorCode::Unsupported, "Platform video output layout is unavailable"));
     const bool eight_bit = platform_storage || video.output == VideoPixelFormat::NV12 || video.output == VideoPixelFormat::I420;
     if (video.codec == CodecId::H264) {
-      const auto parsed = ParseAvc(video.initialization_data);
+      const auto parsed = ParseAvc(video.initialization_data, true);
       if (!parsed.Succeeded()) return R::Failure(parsed.Error());
       if (!eight_bit) return R::Failure(Error(CodecErrorCode::Unsupported, "AVC requires NV12 or I420 output"));
       const auto supported = ValidateSps(parsed.Value(), video.width, video.height);
       if (!supported.Succeeded()) return R::Failure(supported.Error());
     } else if (video.codec == CodecId::Hevc) {
       try {
-        const auto description = ParseHevcConfiguration(video.initialization_data, true, false);
+        const auto description = ParseHevcConfiguration(video.initialization_data, false, true);
         if (description.chroma_format != 1 || description.luma_bits != description.chroma_bits ||
             !(eight_bit ? description.luma_bits == 8 :
                 video.output == VideoPixelFormat::P010 && description.luma_bits == 10))
           return R::Failure(Error(CodecErrorCode::Unsupported, "HEVC output must match an 8-bit or 10-bit 4:2:0 stream"));
+        for (const auto nal : description.parameters) {
+          if (HevcNalType(nal) != 33) continue;
+          const auto sps = ReadHevcSequence(nal);
+          if (sps.luma_bits != description.luma_bits || sps.chroma_bits != description.chroma_bits ||
+              sps.visible_width > video.width || sps.visible_height > video.height || sps.width > 8192 || sps.height > 8192)
+            return R::Failure(Error(CodecErrorCode::Unsupported, "HEVC sequence exceeds decoder geometry or depth"));
+        }
       } catch (const std::invalid_argument& error) {
         return R::Failure(Error(CodecErrorCode::InvalidArgument, error.what()));
       }

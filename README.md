@@ -1,18 +1,21 @@
 # Lib-Media
 
-Lib-Media is a C++20 media library for [HuxerUI](https://github.com/HuxerUI/HuxerUI). It provides file and URL playback,
-audio and video codecs, container I/O, synchronized playback of decoded frames, and access to the system photo library.
-Applications link `HuxerUI::Media` and use the `huxerui::media` namespace.
+Lib-Media is a C++20 media library for [HuxerUI](https://github.com/HuxerUI/HuxerUI) on Android, iOS, macOS,
+Windows, Linux, and the Web. Use the platform player for file and URL playback, or work directly with tracks,
+compressed packets, decoded frames, and GPU textures. Android and iOS also support photo and video selection,
+album browsing, and saving to the system library.
 
-## Integration
+[Installation](#installation) · [Quick start](#quick-start) · [API guide](#api-guide) · [Platform support](#platform-support) · [Examples](#examples)
 
-Use CMake 3.20 or later and load the HuxerUI SDK with `find_package(HuxerUI CONFIG REQUIRED)`. Add **one** of the
-following calls after creating your application's CMake target.
+## Installation
 
-### Git tag
+Use CMake 3.20 or later, a C++20 compiler, and the HuxerUI SDK. Load the SDK with
+`find_package(HuxerUI CONFIG REQUIRED)`, then add **one** of the following calls after creating your app target.
+Replace `my_app` with the target name. Both forms link `HuxerUI::Media`.
 
-Set `LIB_MEDIA_TAG` to an existing [Lib-Media Git tag](https://github.com/HuxerUI/Lib-Media/tags), such as a release tag.
-Pass the plain tag name, for example through the CMake cache. Use the commit form below when selecting an untagged revision.
+### By tag
+
+Set `LIB_MEDIA_TAG` to a [Git tag](https://github.com/HuxerUI/Lib-Media/tags) without the `refs/tags/` prefix.
 
 ```cmake
 huxerui_use_library(my_app
@@ -22,35 +25,23 @@ huxerui_use_library(my_app
 )
 ```
 
-### Git commit
+### By commit
 
-Use the full 40-character SHA to pin a specific revision. The example below uses a published commit. Choose the
-revision that provides the APIs your application needs.
+Set `LIB_MEDIA_COMMIT` to the full 40-character SHA of the [revision](https://github.com/HuxerUI/Lib-Media/commits) you want to pin.
 
 ```cmake
 huxerui_use_library(my_app
     TARGET HuxerUI::Media
     URL "https://github.com/HuxerUI/Lib-Media.git"
-    COMMIT "0cf9f33125bed200563e07626cbe7ae0eb978f38"
-)
-```
-
-### Local checkout
-
-Use this form to build with a checkout beside your application.
-
-```cmake
-huxerui_use_library(my_app
-    TARGET HuxerUI::Media
-    PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Lib-Media"
+    COMMIT "${LIB_MEDIA_COMMIT}"
 )
 ```
 
 ## Quick start
 
-For file or URL playback and photo-library access, register `huxerui::media::Install` once in the application's
-`application_hooks`. Put composable views in a HuxerUI codegen-enabled source. Replace the file path below with
-one your application can read.
+Register `huxerui::media::Install` once in your application hooks for `MediaPlayer` or `MediaLibrary`.
+This example plays an HTTPS video and resumes from the current position after a pause. Put it in a
+HuxerUI codegen-enabled source file. Android apps need the `android.permission.INTERNET` permission for streaming.
 
 ```cpp
 #include <huxerui/huxerui.h>
@@ -61,20 +52,25 @@ using namespace huxerui::media;
 
 [[huxerui::composable]]
 View PlayerPane() {
-    auto player = UseMediaPlayer();
-    auto error = UseState(std::string{});
-    player.OnError([error](const MediaError& value) { error = value.message; });
+  auto player = UseMediaPlayer();
+  auto error = UseState(std::string{});
+  player.OnError([error](const MediaError& value) { error = value.message; });
 
-    return Column {
-        VideoSurface(player).With(Frame{.height = 240.0F}),
-        Button("Open and play").OnClick([player, error] {
-            error = std::string{};
-            if (!player.Prepare(MediaSource(File("/path/to/movie.mp4"))) || !player.Play())
-                error = "Could not start playback.";
-        }),
-        Button("Pause").OnClick([player] { player.Pause(); }),
-        Text(error),
-    };
+  return Column {
+    VideoSurface(player).With(Frame{.height = 240.0F}),
+    Row {
+      Button("Play").OnClick([player, error] {
+        error = std::string{};
+        const auto phase = player.Status().phase;
+        if (phase == MediaPlaybackPhase::Empty || phase == MediaPlaybackPhase::Failed) {
+          player.Prepare(MediaSource(MediaHttpSource{.url = "https://media.w3.org/2010/05/sintel/trailer.mp4"}));
+        }
+        if (!player.Play()) error = "Could not start playback.";
+      }),
+      Button("Pause").OnClick([player] { player.Pause(); }),
+    }.With(Spacing(8.0F)),
+    Text(error),
+  };
 }
 
 View App() { return PlayerPane(); }
@@ -85,77 +81,87 @@ const Application application{
 };
 ```
 
-`MediaPlayer::Create()` creates standalone sessions outside composition for player pools or cross-route handoff, while
-`UseMediaPlayer()` and `UseMediaLibrary()` return handles owned by the composition and its UI thread. Run asynchronous
-photo-library operations through a `TaskScope` in the owning UI context. Codec sessions, container I/O, and
-`DecodedPlayback` can run without the application hook or a window.
+`Prepare()` loads the source asynchronously. Calling `Play()` during preparation starts playback when the
+player is ready. For a picker result, pass the returned `FileReference` directly to `MediaSource` to retain
+access to the file.
 
-## Capabilities
+`UseMediaPlayer()` and `UseMediaLibrary()` bind their sessions to the composition. Use `MediaPlayer::Create()`
+on the UI thread outside composition to keep a player across screens. Container I/O, codecs, and
+`DecodedPlayback` can run without an application hook or a window.
 
-| Use case | Public API |
-| --- | --- |
-| Play local files, retained file references, and HTTP(S)/HLS sources | `MediaPlayer`, `MediaSource`, `VideoSurface()`. [Player API](include/huxerui/media_player.h) |
-| Cache and prefetch HTTP(S) progressive or HLS media on disk | `MediaCache`, `MediaPrefetchTask`. [Player & Cache API](include/huxerui/media_player.h) |
-| Select, browse, preview, or save photos and videos on Android and iOS | `MediaLibrary`, `SystemMediaPickerOptions`, `MediaLibraryPicker()`. [Photo-library guide](docs/media-library.md) |
-| Read, seek, or write media tracks and packets | `MediaDemuxer`, `MediaMuxer`, `MediaTrack`, `ContainerPacket`. [Container guide](docs/media-container.md) |
-| Encode or decode audio and video | `AudioDecoder`, `AudioEncoder`, `VideoDecoder`, `VideoEncoder`. [Codec guide](docs/media-codec.md) |
-| Play PCM audio and schedule decoded video against the audio clock | `DecodedPlayback`. [Decoded playback API](include/huxerui/media_playback.h) |
-| Display, process, or encode supported platform frames and extract thumbnails | `MakeExternalTexture()`, `MakeVideoFrame()`. [GPU video](docs/gpu-video.md) · [Timeline thumbnails](docs/timeline-thumbnail-extraction.md) |
+## API guide
 
-Container support includes MP4/M4A/fMP4, MOV, Matroska, WebM, the WAVE family, AIFF, CAF, ADTS, Ogg, FLAC, and
-MP3. The container guide lists readable and writable codec combinations, MPEG-TS and AVI import, and subtitle
-mappings. Readers can retain compressed packets and configurations for external decoding, including HE-AAC,
-HE-AAC v2, multichannel AAC, AC-3, E-AC-3, and DTS Core. Check demuxer and decoder support separately.
-[Supported combinations](docs/media-container.md#supported-combinations) · [Compressed audio import](docs/media-container.md#compressed-audio-import)
+All public APIs are in `huxerui::media`. The [shared media types](include/huxerui/media_format.h) describe
+codecs, timestamps, audio and video formats, and frames.
 
-Use codec capability queries to discover candidates and `Probe()` to check a complete configuration before creating
-a session. The codec guide lists platform and profile limits for H.264, HEVC, VP8/VP9, AV1, ProRes, AAC-LC, ALAC,
-Opus, Vorbis, FLAC, and MP3. [Capability queries](docs/media-codec.md#capability-queries)
+| Task | Entry points | Reference |
+| --- | --- | --- |
+| Play files, HTTP(S) streams, or HLS and prefetch media on disk | `MediaPlayer`, `VideoSurface()`, `MediaCache` | [Player and cache](include/huxerui/media_player.h) |
+| Open the system picker, display an album browser, or save media | `UseMediaLibrary()`, `PickAsync()`, `MediaLibraryPicker()` | [Photo library](include/huxerui/media_library.h) · [Permissions](docs/media-library.md#availability) |
+| Inspect tracks, seek, or copy packets between containers without re-encoding | `MediaDemuxer`, `MediaTrack`, `MediaMuxer` | [Container API](include/huxerui/media_container.h) · [Guide](docs/media-container.md) |
+| Decode packets or encode PCM and video frames | `AudioDecoder`, `VideoDecoder`, `AudioEncoder`, `VideoEncoder` | [Codec API](include/huxerui/media_codec.h) · [Guide](docs/media-codec.md) |
+| Play PCM and schedule video against the audio clock | `DecodedPlayback` | [Decoded playback](include/huxerui/media_playback.h) |
+| Display a decoded frame or submit a compatible texture for encoding | `MakeExternalTexture()`, `MakeVideoFrame()` | [GPU video](docs/gpu-video.md) · [Sizing and cropping](docs/gpu-video.md#sizing-and-cropping-a-frame) |
+
+### Formats and compatibility
+
+File and URL playback follows the platform player's format and protocol support. For direct packet or frame
+access, check container and codec support separately.
+
+- **Containers.** Read and write MP4, M4A, fragmented MP4, MOV, Matroska, WebM, WAVE, AIFF, CAF, ADTS, Ogg,
+  FLAC, and MP3. The [format matrix](docs/media-container.md#supported-combinations) lists supported tracks,
+  stream and seek requirements, MPEG-TS and AVI import, Annex B streams, and subtitles.
+- **Packet access.** The demuxer preserves compressed audio packets, configuration, and timestamps for
+  [external decoding](docs/media-container.md#compressed-audio-import), including HE-AAC, HE-AAC v2,
+  multichannel AAC, AC-3, E-AC-3, and DTS Core.
+- **Decoding.** Video codecs include H.264, HEVC, VP8, VP9, AV1, and ProRes. Audio codecs include AAC-LC,
+  ALAC, Opus, Vorbis, FLAC, and MP3. [Availability varies by platform](docs/media-codec.md#decoder-platform-status).
+- **Encoding.** Encode video as H.264, HEVC, AV1, or ProRes and audio as AAC-LC, FLAC, or MP3.
+  See [video encoder limits](docs/media-codec.md#video-encoder-platform-limits) and [optional codecs](#optional-codecs).
+- **AVC and HEVC.** MP4 and MOV support the [sample entries](docs/media-container.md#sample-descriptions)
+  `avc1`/`avc3` and `hvc1`/`hev1`. Use `avc3` or `hev1` when samples carry parameter sets.
+  See [decoder initialization and seeking](docs/media-codec.md#avc-and-hevc-decoder-input).
+- **Codec selection.** Use `QueryCapabilities(codec, completion)` to discover candidates, then `Probe()` to
+  check a complete configuration, including frame storage, rate control, and acceleration preferences.
+  [Capability queries](docs/media-codec.md#capability-queries) cover both encoders and decoders.
 
 ## Platform support
 
-| Platform | File and URL playback | Photo-library access | Codec backends |
+| Platform | File and URL playback | Platform codecs | Notes |
 | --- | --- | --- | --- |
-| Android | Media3 ExoPlayer | System picker, album browser, and MediaStore saving | MediaCodec |
-| iOS | AVFoundation | System picker, album browser, and Photos saving | AudioConverter and VideoToolbox |
-| macOS | AVFoundation | — | AudioConverter and VideoToolbox |
-| Windows | Media Foundation MediaEngine | — | Media Foundation transforms |
-| Linux | GTK media backend | — | GStreamer with codec plugins |
-| Web | HTML media elements | — | WebCodecs |
+| Android | Media3 ExoPlayer | MediaCodec | API 23+. Decoded PCM playback requires API 26+. Saving to MediaStore requires Android 10+. |
+| iOS | AVFoundation | AudioConverter and VideoToolbox | iOS 15+. Configure Photos usage descriptions for browsing and saving. |
+| macOS | AVFoundation | AudioConverter and VideoToolbox | Supports [ProRes and ALAC](docs/media-codec.md#prores-422-and-alac). |
+| Windows | Media Foundation MediaEngine | Media Foundation transforms | GPU video requires compatible D3D11 devices and transforms. |
+| Linux | GTK media backend | GStreamer | Install GTK 4.14+, GStreamer 1.24+ development packages, libpulse, and the required codec plugins. |
+| Web | HTML media elements | WebCodecs | Codec availability depends on the browser. Disk prefetch is unavailable. |
 
-File and URL playback follows the platform player's format and protocol support. Android builds require API 23 or
-later, and decoded PCM playback uses AAudio on API 26 or later. Linux builds require GTK 4.14+, GStreamer 1.24+
-development packages, and libpulse. Web codec sessions require browser support for the requested configuration.
-[Photo-library availability](docs/media-library.md#availability) · [Codec platform support](docs/media-codec.md#decoder-platform-status)
+### Optional codecs
 
-## Preview
+These CMake options default to `OFF`. Enable them when configuring your app and supply the corresponding
+headers and libraries for the target architecture.
 
-The [preview app](examples/preview) demonstrates file and URL playback, system photo selection and saving,
-decoded audio and video preview, seek, and packet copy. From a Lib-Media checkout, run it for a platform supported
-by your SDK and host toolchain. For example, on macOS:
+| Option | Dependency | Feature |
+| --- | --- | --- |
+| `HUXERUI_MEDIA_ENABLE_AOM` | libaom | [CPU AV1 encoding and decoding](docs/media-codec.md#av1) on macOS, Windows, and Linux |
+| `HUXERUI_MEDIA_ENABLE_OPUS` | libopus | [Multichannel Opus decoding](docs/media-codec.md#opus-flac-and-mp3) on macOS, Windows, and Linux |
+| `HUXERUI_MEDIA_ENABLE_FLAC_ENCODER` | libFLAC | [FLAC encoding](docs/media-codec.md#flac-and-mp3-encoding) |
+| `HUXERUI_MEDIA_ENABLE_MP3_ENCODER` | libmp3lame | [MP3 encoding](docs/media-codec.md#flac-and-mp3-encoding) |
 
-```sh
-cd examples/preview
-huxerui run macos --config debug
-```
+## Examples
 
-### Automated and device checks
-
-Build and run the native test suite from the library root with the installed SDK:
+The [preview app](examples/preview) demonstrates [playback and photo selection](examples/preview/src/app.cpp),
+[decoded audio](examples/preview/src/decoded_audio.cpp), and [video seeking and packet copy](examples/preview/src/decoded_clip.cpp).
+To run the macOS example from the repository root, use the HuxerUI CLI.
 
 ```sh
-cmake -S . -B build/tests -G Ninja \
-    -DHUXERUI_HOME=/path/to/huxerui-sdk \
-    -DHUXERUI_MEDIA_BUILD_TESTS=ON \
-    -DCMAKE_BUILD_TYPE=Debug
-cmake --build build/tests
-ctest --test-dir build/tests --output-on-failure
+huxerui run macos --example preview
 ```
 
-Device and browser checks depend on the platform and codec configuration. See the
-[codec validation guide](docs/media-codec.md#validation), [photo-library validation](docs/media-library.md#preview-and-validation),
-and [roadmap](docs/media-roadmap.md) for coverage and acceptance cases.
+To run the [contract tests](tests), configure the library with `-DHUXERUI_MEDIA_BUILD_TESTS=ON`, build it,
+and run CTest. See [codec validation](docs/media-codec.md#validation) for platform-specific checks.
 
 ## License
 
-Lib-Media is distributed under the [MIT License](LICENSE).
+Lib-Media is released under the [MIT License](LICENSE). The [bundled Vorbis and Ogg sources](third_party/README.md)
+retain their [libvorbis](third_party/vorbis/COPYING) and [libogg](third_party/ogg/COPYING) licenses.

@@ -46,7 +46,7 @@
         root.AudioEncoder.isConfigSupported(config).then(support => {
           if (!state.active) return;
           if (!support.supported || support.config.codec !== config.codec || support.config.sampleRate !== config.sampleRate ||
-              support.config.numberOfChannels !== config.numberOfChannels || support.config.bitrate !== config.bitrate)
+              support.config.numberOfChannels !== config.numberOfChannels)
             throw new Error('WebCodecs does not support the AAC encoder configuration');
           state.encoder = new root.AudioEncoder({output: (chunk, metadata) => output(state, chunk, metadata), error: error => fail(state, error)});
           state.encoder.configure(config);
@@ -117,10 +117,12 @@
         [183, 35651584, 2139095040, 120000000], [186, 35651584, 4278190080, 240000000]
       ];
       const edge = Math.max(options.width, options.height);
-      const level = levels.find(value => picture <= value[1] && edge * edge <= 8 * value[1] &&
-        rate <= value[2] && options.bitrate <= value[3]);
-      if (!level) throw new Error('HEVC geometry, frame rate, or bit rate exceeds Main-tier limits');
-      return 'hvc1.' + (options.layout === 'P010' ? '2.4' : '1.6') + '.L' + level[0] + '.B0';
+      const high = [0, 0, 0, 0, 0, 30, 50, 100, 160, 240, 240, 480, 800];
+      const level = levels.find((value, index) => picture <= value[1] && edge * edge <= 8 * value[1] &&
+        rate <= value[2] && options.bitrate <= Math.max(value[3], high[index] * 1000000));
+      if (!level) throw new Error('HEVC geometry, frame rate, or bit rate exceeds level limits');
+      const tier = options.bitrate <= level[3] ? '.L' : '.H';
+      return 'hvc1.' + (options.layout === 'P010' ? '2.4' : '1.6') + tier + level[0] + '.B0';
     }
     const blocks = Math.ceil(options.width / 16) * Math.ceil(options.height / 16);
     const rate = blocks * options.rateNumerator / options.rateDenominator;
@@ -134,7 +136,9 @@
       [52, 2073600, 36864, 240000000], [60, 4177920, 139264, 240000000],
       [61, 8355840, 139264, 480000000], [62, 16711680, 139264, 800000000]
     ];
-    const level = levels.find(value => rate <= value[1] && blocks <= value[2] && bitrate <= value[3]);
+    const edge = Math.ceil(Math.max(options.width, options.height) / 16);
+    const level = levels.find(value => rate <= value[1] && blocks <= value[2] && edge * edge <= 8 * value[2] &&
+      bitrate <= value[3]);
     if (!level) throw new Error('H.264 geometry/rate/bitrate exceeds the supported level table');
     return 'avc1.' + options.profile.toString(16).padStart(2, '0') +
       (options.profile === 66 ? 'e0' : '00') + level[0].toString(16).padStart(2, '0');
@@ -207,12 +211,15 @@
           throw new Error('WebCodecs cannot enforce the requested numeric B-picture bound');
         const config = {codec: codec(options), width: options.width, height: options.height,
           framerate: options.rateNumerator / options.rateDenominator, bitrate: options.bitrate,
-          latencyMode: 'quality', ...(options.hevc ? {hevc: {format: 'hevc'}} : {avc: {format: 'avc'}})};
+          latencyMode: options.realtime ? 'realtime' : 'quality',
+          ...(options.acceleration && {hardwareAcceleration: options.acceleration}),
+          ...(options.mode && {bitrateMode: options.mode}), ...(options.hevc ? {hevc: {format: 'hevc'}} : {avc: {format: 'avc'}})};
         root.VideoEncoder.isConfigSupported(config).then(support => {
           if (!state.active) return;
           if (!support.supported || support.config.codec.toLowerCase() !== config.codec.toLowerCase() ||
               support.config.width !== config.width || support.config.height !== config.height ||
-              support.config.latencyMode !== 'quality' ||
+              support.config.latencyMode !== config.latencyMode ||
+              (options.mode && support.config.bitrateMode !== options.mode) ||
               (options.hevc ? (support.config.hevc?.format ?? 'hevc') !== 'hevc' : support.config.avc?.format !== 'avc'))
             throw new Error('WebCodecs does not support the requested video configuration');
           if (options.layout === 'P010') {

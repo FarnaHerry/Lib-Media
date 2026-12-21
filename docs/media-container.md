@@ -27,7 +27,7 @@ Pass the description selected by a packet to the corresponding decoder for a sup
 | MP3 | MPEG Layer III frames, including variable bitrate | Sequential or random access | Random write for whole-track packet copy |
 | MPEG-TS | Single-program AVC/HEVC, ADTS AAC, AC-3, E-AC-3, and 16-bit DTS Core | Fixed input; random access for seek | Remux compatible tracks to MP4 or MKV |
 | RIFF AVI | Unreordered AVC/HEVC and packed LPCM | Fixed input; random access for seek | Remux compatible tracks to MOV |
-| Annex B elementary stream | Untimed AVC/HEVC access units | Fixed input; random access for seek | Remux after assigning a timeline |
+| Annex B elementary stream | Untimed AVC/HEVC access units | Fixed input, no timed seek | Sequential write with active parameter sets at random access |
 | SubRip and WebVTT | UTF-8 text cues with millisecond timing | Fixed input; random access for seek | Sequential or random write |
 
 MP4 and MOV use self-contained samples in decode order within each track. The fragmented writer emits an
@@ -128,10 +128,16 @@ refer to this table. MP4 and MOV accept multiple descriptions of one codec for A
 AAC descriptions share a sample rate and channel count. Pass one track per ID with its full table
 when opening the muxer.
 
-HEVC tracks retain `hvcC` and their `hvc1` or `hev1` sample entry. With `hvc1`, parameter sets are
-in the configuration and the writer rejects in-band parameter sets. `hev1` can carry parameter sets in
-samples, and its seek points report the container sync mark. With random input, a validated `hvc1`
-IDR can report `Independent`. Presentation rotation combines right-angle movie and track transforms
+AVC and HEVC tracks retain their original `avcC` or `hvcC`. An empty `sample_entry` selects `avc1` or
+`hvc1` for output. Use `avc3` or `hev1` for samples containing parameter sets. These are sample entries
+in the track description. File brands in `ftyp` are selected by the writer independently.
+The `hvc1` writer requires complete configuration arrays and rejects parameter sets in packets.
+Packet copy preserves the supplied record and sample bytes. See [decoder input](media-codec.md#avc-and-hevc-decoder-input)
+for repeated or changing parameter sets.
+
+With random input, verified `avc1` IDR and `hvc1` IDR, CRA or BLA pictures can report `Independent`.
+For `avc3` and `hev1`, seek points retain the more conservative `SyncMarked` classification.
+Presentation rotation combines right-angle movie and track transforms
 and is emitted as a track matrix. Packet bytes and coded dimensions retain their original orientation.
 
 Video descriptions also retain `pasp` as `pixel_aspect_ratio` and `colr`, `mdcv`, `clli`, `amve`, `dvcC`, and `dvvC`
@@ -283,7 +289,7 @@ identifies the anchor and `decode_start_pts` identifies the media PTS of the fir
 track. For AAC in MP4 or MOV, the reader resolves the edit first and includes the contiguous preceding access
 unit when it shares the configuration. For Opus, the presentation anchor respects the known audible start
 while decode start retains codec delay or link pre-skip. Other selected tracks can start at different media
-times. For AVC and HEVC, an independent point has verified IDR syntax. VP9 seeking uses the container sync
+times. AVC and HEVC use the [sample entry and picture syntax](#sample-descriptions) to classify seek points. VP9 seeking uses the container sync
 flag and the decoder checks the first frame header. VP8 and AV1 use the same contract, with AV1 requiring a
 sequence header before its first displayed key frame.
 
@@ -334,7 +340,7 @@ and timing through the muxer. AV1 output uses regular, fast-start, or fragmented
 marked sync packets before building seek entries. Decoder availability is independent of packet copy.
 [AV1 in MP4](https://aomediacodec.github.io/av1-isobmff/) · [Matroska codec mappings](https://www.matroska.org/technical/codec_specs.html)
 
-### MPEG-TS, Annex B, and AVI import
+### MPEG-TS, Annex B, and AVI
 
 The importers build a bounded packet index from a fixed input up to 128 MiB. MPEG-TS supports
 188-byte packets, one continuous program with stable PAT and PMT, one complete AVC or HEVC picture per
@@ -350,7 +356,14 @@ same `MediaDemuxer` API as for other formats.
 The raw Annex B reader groups AVC or HEVC NAL units into access units. All three readers supply the video
 configuration and four-byte length-prefixed packets. Raw Annex B has no PTS, DTS, duration, or timed
 seek index. A caller with the original timing can assign it and remux. Supply actual decode order and
-presentation timestamps for reordered video.
+presentation timestamps for reordered video. Changes to AVC or HEVC parameter sets at a random-access
+picture create a new sample description. Repeated sets leave the description index unchanged.
+
+For raw output, pass one unrotated AVC or HEVC track to `MediaMuxer::Open` with `ContainerFormat::AnnexB`.
+Use length-prefixed packets in decode order. Begin each description with a random-access picture. The
+writer replaces lengths with four-byte start codes and emits the active parameter sets after any access-unit
+delimiter at each random-access picture. Raw output omits timestamps. Resolve presentation edits and
+remove incompatible container metadata before opening this output.
 [ITU H.222.0](https://www.itu.int/rec/T-REC-H.222.0) · [AVI RIFF reference](https://learn.microsoft.com/en-us/windows/win32/directshow/avi-riff-file-reference)
 
 ### Standalone subtitles

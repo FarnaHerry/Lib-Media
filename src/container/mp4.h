@@ -62,13 +62,21 @@ inline constexpr Mp4AudioTag Mp4AudioTags[]{
     {"\xa9" "day", &MediaAudioMetadata::date}};
 
 bool Mp4VideoExtensionTag(std::uint32_t tag);
+
 void ValidateMp4VideoExtension(std::uint32_t tag, ByteView payload, CodecId codec, ContainerErrorCode error);
+
 bool AvcIdr(ByteView bytes, unsigned length_size, ContainerErrorCode error);
+
 unsigned HevcNalLength(ByteView config, bool hvc1, ContainerErrorCode error);
-bool HevcIdr(ByteView bytes, unsigned length_size, bool hvc1, ContainerErrorCode error);
+
+bool HevcRandomAccess(ByteView bytes, unsigned length_size, bool hvc1, ContainerErrorCode error);
+
 void ValidateAv1Configuration(ByteView config, ContainerErrorCode error);
+
 bool Av1Sync(ByteView bytes, ContainerErrorCode error);
+
 bool ProResEntry(std::uint32_t tag);
+
 void ValidateMovDataDescription(std::string_view entry, ByteView data, ContainerErrorCode error);
 
 } // namespace huxerui::media::detail
