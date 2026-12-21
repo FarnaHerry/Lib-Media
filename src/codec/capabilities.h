@@ -15,8 +15,21 @@ CapabilitySnapshot DefaultCapabilities(CapabilityKind kind);
 
 void SetUnavailable(CapabilitySnapshot& snapshot, std::string diagnostic);
 
-CodecResult<AudioDecoderCapabilities> ApplyAudioDecoderProbe(
-    AudioDecoderCapabilities snapshot, std::uint32_t sample_rate, CodecResult<void> result);
+template<class T> CodecResult<T> ApplyAudioProbe(
+    T snapshot, std::uint32_t sample_rate, CodecResult<void> result) {
+  using R = CodecResult<T>;
+  if (result.Succeeded()) {
+    snapshot.availability = CodecSupport::Supported;
+    const auto rate = std::ranges::find(snapshot.sample_rates, sample_rate, &CodecCapability<std::uint32_t>::value);
+    if (rate != snapshot.sample_rates.end()) rate->support = CodecSupport::Supported;
+  } else {
+    auto error = std::move(result).Error();
+    if (error.code == CodecErrorCode::InvalidArgument) return R::Failure(std::move(error));
+    // A rejected configuration says nothing about other rates, layouts, or bitstreams.
+    snapshot.diagnostic = std::move(error.message);
+  }
+  return R::Success(std::move(snapshot));
+}
 
 template<class T> void SetSupport(std::vector<CodecCapability<T>>& values, CodecSupport support) {
   for (auto& value : values) value.support = support;

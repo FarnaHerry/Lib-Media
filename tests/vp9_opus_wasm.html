@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Lib-Media VP9 and Opus round trips</title>
+<pre>Running VP9 and Opus encoding and container checks…</pre>
+<script type="module">
+import create from './media_vp9_opus_tests.js';
+const output = document.querySelector('pre');
+try {
+  const module = await create({noInitialRun: true, huxeruiStorageKey: 'org.huxerui.media.vp9opus.test',
+    print: line => output.textContent = line, printErr: line => output.textContent = line});
+  module._main();
+} catch (error) { output.textContent = 'FAIL: ' + error.message; }
+</script>

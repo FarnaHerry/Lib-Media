@@ -71,6 +71,7 @@ private:
   const std::size_t sample_stride_;
   Bytes assembly_;
   std::uint32_t assembly_samples_ = 0;
+  std::uint16_t pre_skip_ = 0;
   std::uint64_t input_samples_ = 0, submitted_samples_ = 0, encoded_samples_ = 0;
   std::optional<MediaTimestamp> input_start_;
   std::optional<std::int64_t> next_packet_pts_;

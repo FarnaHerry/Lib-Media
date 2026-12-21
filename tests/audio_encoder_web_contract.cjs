@@ -36,6 +36,21 @@ async function ready(env) {
   return id;
 }
 async function run() {
+  for (const present of [true, false]) {
+    const env = environment(), id = env.api.open({...options, opus: true}), probe = env.probes.shift();
+    assert.equal(probe.config.codec, 'opus');
+    assert.equal(probe.config.opus.frameDuration, 20000);
+    assert.equal(probe.config.aac, undefined);
+    probe.resolve({supported: true, config: probe.config}); await turn();
+    env.api.submit(id, new Uint8Array(3840), 0, 960);
+    const description = new Uint8Array([79,112,117,115,72,101,97,100,1,2,56,1,128,187,0,0,0,0,0]);
+    env.encoders[0].callbacks.output(chunk(), present ? {decoderConfig: {...probe.config, description}} : {});
+    if (present) {
+      assert.deepEqual(env.api.poll(id).description, description);
+      assert.equal(env.api.poll(id).kind, 'packet');
+    } else assert.match(env.api.error(id), /initialization/);
+    env.api.close(id);
+  }
   const env = environment();
   const adjusted = env.api.open(options);
   const request = env.probes.shift();
@@ -89,6 +104,6 @@ async function run() {
   env.api.submit(quota, new Uint8Array(4096), 0, 1024);
   for (let i = 0; i < 10; ++i) quotaEncoder.callbacks.output(chunk(i * 21333), i ? undefined : metadata());
   assert.match(env.api.error(quota), /reserved/); env.api.close(quota);
-  console.log('Web AAC encoder support, bounds, metadata, input release, flush and retirement contracts passed');
+  console.log('Web AAC and Opus encoder support, bounds, metadata, input release, flush and retirement contracts passed');
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

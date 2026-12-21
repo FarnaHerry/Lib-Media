@@ -36,6 +36,17 @@ async function ready(env, config = options) {
 }
 async function run() {
   {
+    const env = environment(), id = await ready(env, {...options, vp9: true, profile: 100});
+    const encoder = env.encoders[0];
+    assert.equal(encoder.config.codec, 'vp09.00.21.08');
+    assert.equal(encoder.config.avc, undefined);
+    env.api.submit(id, new Uint8Array(4), 33367, 33366);
+    encoder.callbacks.output(chunk(33367), {decoderConfig: {codec: encoder.config.codec}});
+    assert.equal(env.api.poll(id).description.length, 0);
+    assert.equal(env.api.poll(id).pts, 33367);
+    env.api.close(id);
+  }
+  {
     const env = environment({VideoEncoder: undefined}), id = env.api.open(options);
     assert.match(env.api.error(id), /unavailable/); env.api.close(id);
   }
@@ -143,6 +154,6 @@ async function run() {
     env.api.submit(id, new Uint8Array(1), 0, null); env.api.finish(id); env.api.close(id);
     encoder.resolveFlush(); await turn(); assert.equal(encoder.closed, 1);
   }
-  console.log('Web H.264 capabilities, no-drop mode, reorder identity, bounded batches, metadata, flush and retirement passed');
+  console.log('Web H.264, HEVC and VP9 capabilities, no-drop mode, reorder identity, bounded batches, metadata, flush and retirement passed');
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

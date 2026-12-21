@@ -119,7 +119,7 @@ void AudioDecoder::QueryCapabilities(CodecId codec, std::function<void(CodecResu
   Probe(config, [audio = std::move(audio), rate = config.output.sample_rate, codec,
                  completion = std::move(completion)](CodecResult<void> result) mutable {
     if (codec == CodecId::Flac) audio.availability = CodecSupport::Supported;
-    if (completion) completion(detail::ApplyAudioDecoderProbe(std::move(audio), rate, std::move(result)));
+    if (completion) completion(detail::ApplyAudioProbe(std::move(audio), rate, std::move(result)));
   });
 }
 
@@ -175,6 +175,21 @@ void AudioEncoder::QueryCapabilities(std::function<void(CodecResult<AudioEncoder
 void AudioEncoder::QueryCapabilities(CodecId codec, std::function<void(CodecResult<AudioEncoderCapabilities>)> completion) {
   if (codec == CodecId::Aac) return QueryCapabilities(std::move(completion));
   auto audio = std::get<AudioEncoderCapabilities>(detail::DefaultCapabilities(CapabilityKind::AudioEncoder));
+  if (codec == CodecId::Opus) {
+#ifdef MEDIA_HAS_OPUS
+    audio.hardware_acceleration = CodecSupport::Unsupported;
+#endif
+    audio.sample_rates = {{48000}};
+    audio.library_limits.sample_rate = CodecUIntRange{48000, 48000, 1};
+    audio.library_limits.bitrate = CodecUIntRange{6000, 510000, 1};
+#if defined(_WIN32) && !defined(MEDIA_HAS_OPUS)
+    return Snapshot(CapabilityKind::AudioEncoder, std::move(audio), std::move(completion), "Opus encoding requires libopus on Windows");
+#endif
+    AudioEncoderConfig config{.input = {48000, AudioSampleFormat::S16}, .bitrate = 96000, .codec = codec};
+    return Probe(config, [audio = std::move(audio), completion = std::move(completion)](CodecResult<void> result) mutable {
+      if (completion) completion(detail::ApplyAudioProbe(std::move(audio), 48000, std::move(result)));
+    });
+  }
   audio.hardware_acceleration = CodecSupport::Unsupported;
   const char* unavailable = nullptr;
   if (codec == CodecId::Flac) {
@@ -214,7 +229,14 @@ void VideoEncoder::QueryCapabilities(CodecId codec, std::function<void(CodecResu
   auto video = std::get<VideoEncoderCapabilities>(detail::DefaultCapabilities(CapabilityKind::VideoEncoder));
   video.profiles.clear();
   VideoEncoderConfig config{.input = {320, 240, {0, 0, 320, 240}}, .codec = codec};
-  if (codec == CodecId::ProRes) {
+  if (codec == CodecId::Vp9) {
+    config.bitrate = 500000;
+#ifdef MEDIA_HAS_VPX
+    video.hardware_acceleration = CodecSupport::Unsupported;
+#elif defined(__APPLE__) || defined(_WIN32)
+    return Snapshot(CapabilityKind::VideoEncoder, std::move(video), std::move(completion), "VP9 encoding requires libvpx on this platform");
+#endif
+  } else if (codec == CodecId::ProRes) {
     video.pixel_formats = {{VideoPixelFormat::P210}, {VideoPixelFormat::Ayuv16}};
     video.library_limits.bitrate.reset();
     config.input.pixel_format = VideoPixelFormat::P210;

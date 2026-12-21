@@ -112,14 +112,14 @@ void UnknownBounds() {
 void AudioReferenceEvidence() {
   auto snapshot = std::get<AudioDecoderCapabilities>(DefaultCapabilities(CapabilityKind::AudioDecoder));
   snapshot.sample_rates = {{48000}, {44100}};
-  const auto rejected = ApplyAudioDecoderProbe(snapshot, 48000,
+  const auto rejected = ApplyAudioProbe(snapshot, 48000,
       CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Rejected stereo reference")));
   Check(rejected.Succeeded() && rejected->availability == CodecSupport::Unknown &&
         rejected->sample_rates.front().support == CodecSupport::Unknown &&
         rejected->sample_rates.back().support == CodecSupport::Unknown &&
         rejected->channel_layouts.front().support == CodecSupport::Unknown &&
         !rejected->diagnostic.empty(), "One rejected configuration marked the codec unavailable");
-  const auto accepted = ApplyAudioDecoderProbe(std::move(snapshot), 44100, CodecResult<void>::Success());
+  const auto accepted = ApplyAudioProbe(std::move(snapshot), 44100, CodecResult<void>::Success());
   Check(accepted.Succeeded() && accepted->availability == CodecSupport::Supported &&
         accepted->sample_rates.front().support == CodecSupport::Unknown &&
         accepted->sample_rates.back().support == CodecSupport::Supported,

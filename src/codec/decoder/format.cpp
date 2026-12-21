@@ -249,41 +249,6 @@ CodecResult<unsigned> Vp9Level(std::span<const std::byte> bytes) {
   return R::Success(level);
 }
 
-CodecResult<bool> Vp9PacketDisplays(std::span<const std::byte> bytes) {
-  using R = CodecResult<bool>;
-  const auto displays = [](std::span<const std::byte> frame) {
-    if (frame.empty() || (std::to_integer<unsigned>(frame.front()) & 0xf0) != 0x80)
-      return R::Failure(Error(CodecErrorCode::InvalidData, "VP9 requires a profile 0 frame header"));
-    // show_existing_frame and show_frame both produce a picture for presentation.
-    return R::Success((std::to_integer<unsigned>(frame.front()) & 0x0a) != 0);
-  };
-  if (bytes.empty()) return displays(bytes);
-  const auto marker = std::to_integer<unsigned>(bytes.back());
-  if ((marker & 0xe0) != 0xc0) return displays(bytes);
-  const auto count = (marker & 7) + 1, width = ((marker >> 3) & 3) + 1;
-  const auto index_size = 2 + count * width;
-  if (bytes.size() < index_size || bytes[bytes.size() - index_size] != bytes.back()) return displays(bytes);
-  const auto index = bytes.last(index_size);
-  auto frames = bytes.first(bytes.size() - index_size);
-  bool visible = false;
-  for (unsigned i = 0; i < count; ++i) {
-    std::uint32_t size = 0;
-    for (unsigned j = 0; j < width; ++j)
-      size |= std::to_integer<std::uint32_t>(index[1 + i * width + j]) << (8 * j);
-    if (!size || size > frames.size())
-      return R::Failure(Error(CodecErrorCode::InvalidData, "VP9 superframe index exceeds its packet"));
-    auto frame = displays(frames.first(size));
-    if (!frame.Succeeded()) return frame;
-    if (frame.Value() && visible)
-      return R::Failure(Error(CodecErrorCode::Unsupported, "VP9 packets may contain at most one visible frame"));
-    visible |= frame.Value();
-    frames = frames.subspan(size);
-  }
-  if (!frames.empty())
-    return R::Failure(Error(CodecErrorCode::InvalidData, "VP9 superframe sizes do not cover its packet"));
-  return R::Success(visible);
-}
-
 CodecResult<bool> ValidatePacket(const EncodedPacket& packet, const DecoderConfig& config, bool needs_key, NalSample* sample) {
   using R = CodecResult<bool>;
   auto invalid = [](const char* text) { return R::Failure(Error(CodecErrorCode::InvalidData, text)); };

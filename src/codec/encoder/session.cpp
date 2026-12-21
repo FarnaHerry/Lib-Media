@@ -1,4 +1,5 @@
 #include "session.h"
+#include "container/container_io.h"
 #include "format/platform_video_storage.h"
 
 #include <algorithm>
@@ -178,6 +179,7 @@ AudioEncoderState::Retired AudioEncoderState::Clear() {
   retired.output.swap(output_);
   retired.reservations.swap(reservations_);
   assembly_samples_ = 0;
+  pre_skip_ = 0;
   input_samples_ = submitted_samples_ = encoded_samples_ = 0;
   input_start_.reset(); next_packet_pts_.reset(); format_.reset();
   waiting_credit_ = finish_sent_ = eos_queued_ = extra_reserved_ = false;
@@ -290,7 +292,7 @@ void AudioEncoderState::Run(bool capacity) {
     terminal = phase_ == Phase::Closed || phase_ == Phase::Failed;
     if (!terminal && (phase_ == Phase::Running || phase_ == Phase::Draining) && !eos_queued_ &&
         ((!waiting_credit_ && (!input_.empty() || assembly_samples_ == block_samples_)) ||
-            (config_.codec == CodecId::Aac && submitted_samples_ > encoded_samples_ && !waiting_credit_) ||
+            ((config_.codec == CodecId::Aac || config_.codec == CodecId::Opus) && submitted_samples_ > encoded_samples_ && !waiting_credit_) ||
             (phase_ == Phase::Draining && (!waiting_credit_ || finish_sent_)))) ScheduleLocked(2);
   }
   if (terminal) Cleanup();
@@ -300,8 +302,13 @@ void AudioEncoderState::End(AudioEncoderEnd end) {
   if (eos_queued_) return;
   if (phase_ != Phase::Draining || !input_.empty() || assembly_samples_ || (input_samples_ && !finish_sent_))
     Reject("Audio encoder ended before draining accepted PCM");
-  if (!input_samples_) end = {0, 0};
-  else if (end.padding_samples) {
+  if (!input_samples_) {
+    end = {0, 0};
+  } else if (config_.codec == CodecId::Opus) {
+    if (!format_ || (end.priming_samples && *end.priming_samples != pre_skip_))
+      Reject("Inconsistent Opus encoder delay");
+    end = {pre_skip_, std::nullopt};
+  } else if (end.padding_samples) {
     const auto fill = submitted_samples_ - input_samples_;
     if (*end.padding_samples > UINT64_MAX - fill) Reject("Audio encoder padding count overflow");
     *end.padding_samples += fill;
@@ -329,10 +336,26 @@ void AudioEncoderState::Publish(AudioEncoderBackendOutput value, std::uint64_t g
   if (auto* format = std::get_if<AudioEncodeFormat>(&value)) {
     auto valid = ValidateAudioEncodeFormat(*format, config_);
     if (!valid.Succeeded()) throw SessionFailure{valid.Error()};
+    if (config_.codec == CodecId::Opus) pre_skip_ = Number<std::uint16_t>(format->initialization_data, 10, true);
     if (format_ && *format_ != *format) Reject("Audio format changed during encoding");
     if (!format_) { format_ = *format; output_.push_back(std::move(*format)); wake_pending_ = true; }
   } else if (auto* packet = std::get_if<EncodedPacket>(&value)) {
     const auto size = packet->data.AsBytes().size();
+    if (config_.codec == CodecId::Opus) {
+      try {
+        if (OpusPacketSamples(packet->data.AsBytes(), ContainerErrorCode::InvalidData) != block_samples_)
+          Reject("Expected a 20 ms Opus packet");
+      } catch (const ContainerError& error) {
+        throw SessionFailure{Error(CodecErrorCode::InvalidData, error.message)};
+      }
+      // A padded input block can cause the backend to flush a whole packet of silence.
+      if (finish_sent_ && encoded_samples_ >= input_samples_ + pre_skip_) return;
+      if (encoded_samples_ > INT64_MAX) Reject("Opus sample clock overflow");
+      packet->pts = {std::int64_t(encoded_samples_) - pre_skip_, 48000};
+      packet->dts.reset();
+      packet->duration = MediaTimestamp{block_samples_, 48000};
+      packet->key_frame = true;
+    }
     const auto pts = packet->pts.Rescale(config_.input.sample_rate);
     const auto dts = packet->dts ? packet->dts->Rescale(config_.input.sample_rate) : std::optional<MediaTimestamp>{};
     const auto length = config_.codec == CodecId::Aac ? std::optional{MediaTimestamp{block_samples_, config_.input.sample_rate}} :
@@ -388,7 +411,8 @@ void AudioEncoderState::Process(std::uint64_t generation) {
         if (input.offset == input.data.AsBytes().size()) input_.pop_front();
       }
       const bool tail = phase_ == Phase::Draining && input_.empty();
-      if (tail && config_.codec == CodecId::Aac && assembly_samples_ && assembly_samples_ < block_samples_) {
+      const bool pad = config_.codec == CodecId::Aac || config_.codec == CodecId::Opus;
+      if (tail && pad && assembly_samples_ && assembly_samples_ < block_samples_) {
         std::fill(assembly_.begin() + assembly_samples_ * sample_stride_, assembly_.end(), std::byte{});
         assembly_samples_ = block_samples_;
       }
@@ -719,13 +743,13 @@ void VideoEncoderState::Publish(VideoEncoderBackendOutput value, std::uint64_t g
     auto size = packet->data.AsBytes().size();
     const auto pts = packet->pts.Rescale(1000000);
     auto dts = packet->dts ? packet->dts->Rescale(1000000) : std::optional<MediaTimestamp>{};
-    const bool prores = config_.codec == CodecId::ProRes;
+    const bool no_reorder = config_.codec == CodecId::ProRes || config_.codec == CodecId::Vp9;
     if (size > config_.max_packet_bytes)
       throw SessionFailure{Error(CodecErrorCode::ResourceExhausted, "Video output exceeds the reserved packet bound")};
     if (!format_ || !origin_ || !size || !pts || (packet->dts && !dts))
       Reject("Video output has missing configuration or invalid timing");
-    if (prores) {
-      if (dts && *dts != *pts) Reject("ProRes decode and presentation timestamps must match");
+    if (no_reorder) {
+      if (dts && *dts != *pts) Reject("Decode and presentation timestamps must match");
       dts = pts;
     }
     auto found = pending_.find(pts->ticks);
@@ -762,8 +786,8 @@ void VideoEncoderState::Publish(VideoEncoderBackendOutput value, std::uint64_t g
     struct Storage { std::shared_ptr<Credit> credit; BufferReference bytes; };
     auto storage = std::make_shared<Storage>(Storage{timing.credit, packet->data});
     packet->data = BufferReference(storage->bytes.AsBytes(), storage);
+    if (no_reorder) packet->dts = timing.pts;
     packet->pts = timing.pts; packet->duration = timing.duration; packet->key_frame = picture->key_frame;
-    if (prores) packet->dts = timing.pts;
     output_.push_back(std::move(*packet)); wake_pending_ = true;
   } else {
     if (phase_ != Phase::Draining || !input_.empty() || !pending_.empty() || (origin_ && !finish_sent_))

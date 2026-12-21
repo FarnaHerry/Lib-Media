@@ -6,8 +6,8 @@ No `Install()`, View, Runtime, window, or application Task is needed. Existing M
 
 This guide covers AAC-LC, Opus, Vorbis, FLAC, and MP3 decoded to CPU PCM, and AVC, HEVC, VP8, VP9, and AV1 decoded to video frames.
 macOS supports progressive ProRes 422 and 4444. Compatible iOS devices support standard ProRes 422. Both platforms support mono or stereo ALAC.
-The same header provides `AudioEncoder` for AAC-LC, optional FLAC and MP3, and `VideoEncoder` for H.264, HEVC,
-optional AV1, and macOS ProRes. Codec sessions do not
+The same header provides `AudioEncoder` for AAC-LC, Opus, FLAC and MP3, and `VideoEncoder` for H.264, HEVC,
+VP9, AV1, and macOS ProRes. Some codecs require [optional dependencies](../README.md#optional-codecs). Codec sessions do not
 demux MP4, load URLs/files, play PCM, or publish textures. A source/demuxer owns packet extraction;
 [decoded-input playback #102](https://github.com/HuxerUI/HuxerUI/issues/102) is an independent consumer.
 
@@ -70,6 +70,7 @@ or H.264 for video. Only H.264 populates the profile list. Use `Probe()` for the
 | AAC-LC and H.264 | Adapter discovery as described below |
 | HEVC, VP8, VP9, AV1 and ProRes video | A representative CPU configuration for an implemented direction. Only the tested pixel format gains positive evidence. |
 | Opus, FLAC, MP3 and ALAC decoding | A 48 kHz stereo reference, plus known multichannel layouts when a software backend is present |
+| Opus encoding | A 48 kHz interleaved S16 stereo configuration at 96 kbit/s. The actual stream must supply a usable pre-skip. |
 | Vorbis decoding, FLAC and MP3 encoding | Availability and input or output candidates from the compiled software backend |
 | AC-3, E-AC-3 and DTS decoding | Compressed import only. Built-in decoding reports `Unsupported`. |
 
@@ -163,6 +164,48 @@ Android and Web can also request platform frame storage for compatible decoder c
 Matroska/WebM packet copy and seek use the shared C++ container implementation on all six platforms.
 [Container format mappings](media-container.md#supported-combinations)
 
+### VP9 and Opus encoding
+
+Select `CodecId::Vp9` in `VideoEncoderConfig` and `CodecId::Opus` in `AudioEncoderConfig`.
+Use the codec-specific `QueryCapabilities()` overload, then `Probe()` with the intended settings.
+The platform can still reject a stream during output negotiation.
+
+| Platform | VP9 profile 0 | Opus mono/stereo |
+| --- | --- | --- |
+| Android | MediaCodec `video/x-vnd.on2.vp9`, API 28+ with a compatible byte-buffer encoder | MediaCodec `audio/opus` with OpusHead in the output format or codec config buffer |
+| iOS | libvpx built for the device or simulator SDK | AudioConverter with reported leading frames |
+| macOS | libvpx | AudioConverter with reported leading frames |
+| Windows | libvpx | libopus |
+| Linux | GStreamer `vp9enc` with `videoconvert` | GStreamer `opusenc` with the OpusHead stream header |
+| Web | WebCodecs VideoEncoder with an 8-bit `vp09.00` configuration | WebCodecs AudioEncoder with raw Opus packets and OpusHead in `decoderConfig.description` |
+
+Set `HUXERUI_MEDIA_ENABLE_VPX=ON` or `HUXERUI_MEDIA_ENABLE_OPUS=ON` to select the corresponding
+software encoder at build time, including on systems with a platform encoder. Both options default to off.
+Supply target-compatible headers and libraries through the toolchain or the `MEDIA_VPX_INCLUDE_DIR` and
+`MEDIA_VPX_LIBRARY`, or `MEDIA_OPUS_INCLUDE_DIR` and `MEDIA_OPUS_LIBRARY`, cache entries.
+libvpx must include the VP9 encoder. libopus also enables Opus mapping family one decoding.
+
+VP9 accepts CPU I420 or NV12, even dimensions, and 8-bit SDR. Keep `max_b_frames` at zero or unset and
+omit `peak_bitrate`. Each packet represents one visible picture. The format has empty initialization data.
+Packet PTS and DTS both retain the original input PTS, including fractional frame intervals. The encoder reads
+the key frame flag from the VP9 header. Use that flag for WebM and Matroska sync samples and Cues.
+[VP9 levels](https://www.webmproject.org/vp9/levels/)
+
+Opus accepts interleaved S16 mono or stereo at 48 kHz with a target of 6–510 kbit/s, subject to the
+backend's limits. Submit contiguous PCM in arbitrary chunk sizes. Each output packet covers 960 samples
+per channel (20 ms). The 19-byte mapping family zero OpusHead contains the reported encoder delay.
+A missing or invalid header or unavailable delay fails the stream. The library never estimates pre-skip
+from the first platform timestamp. On the 48 kHz clock, packet `i` starts at
+`input_start + i * 960 - priming_samples`. The first PTS can be negative.
+
+After `Finish()`, the encoder excludes whole packets beyond the audible interval. The summary reports
+`padding_samples = encoded_samples - priming_samples - input_samples`. Hold the last packet until the
+summary arrives to write its [trailing trim](media-container.md#encoding-vp9-and-opus).
+The [round-trip test](../tests/vp9_opus.cpp) exercises partial and complete blocks, a nonzero input
+origin, fractional video PTS, key frame requests, and packet-level readback. Run `media_vp9_opus_tests`
+with an optional fresh output directory to retain the files for independent decoding. On Web, serve
+`vp9_opus_wasm.html` with the generated JS and WASM files on localhost or HTTPS.
+
 ### AV1
 
 Set `VideoDecoderConfig::codec` to `CodecId::Av1`. Pass the AV1 configuration record from the sample description
@@ -245,7 +288,7 @@ one PCM block with its submitted PTS. Pass the decode-start packet returned by t
 
 ### Audio encoder bitrates
 
-AAC-LC uses `AudioEncoderConfig::bitrate` as a target in bits per second. Adapters accept an adjusted
+AAC-LC and Opus use `AudioEncoderConfig::bitrate` as a target in bits per second. Adapters accept an adjusted
 rate when the platform preserves the codec, sample rate, channel count and initialization data. A platform
 can reject a target at configuration time. The Windows system AAC encoder accepts 96, 128, 160 or 192 kbit/s.
 FLAC ignores the target. MP3 requires a standard CBR value.
@@ -338,7 +381,7 @@ the leading and trailing sample counts to `EndTrack()` for regular or fast-start
   AC-3, E-AC-3, and DTS for an external decoder. The source/container layer owns any priming and padding.
   [Compressed audio import](media-container.md#compressed-audio-import)
 - Opus uses a complete packet and OpusHead with a 48 kHz output clock. The platform adapters accept family zero.
-  On macOS, Windows, and Linux, configure `-DHUXERUI_MEDIA_ENABLE_OPUS=ON` with target-compatible libopus
+  Configure `-DHUXERUI_MEDIA_ENABLE_OPUS=ON` with target-compatible libopus
   to decode family one in supported PCM layouts. The container
   supplies pre-skip and end trim for the consumer to apply. Apple configures AudioConverter to return the complete
   packet, including a 2.5 ms first packet when pre-skip is zero. Reopen or reset when seeking into another Ogg link.

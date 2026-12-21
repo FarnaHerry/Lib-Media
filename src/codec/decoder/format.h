@@ -18,8 +18,6 @@ inline constexpr unsigned Mp3SynthesisDelay = 529;
 // Builds a reservoir-independent frame to flush an MP3 decoder's remaining synthesis samples.
 Bytes Mp3DrainFrame(std::span<const std::byte> packet);
 
-CodecResult<bool> Vp9PacketDisplays(std::span<const std::byte> bytes);
-
 // Reads the optional level from Matroska/WebM codec feature metadata for VP9 profile 0.
 CodecResult<unsigned> Vp9Level(std::span<const std::byte> bytes);
 

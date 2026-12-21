@@ -10,12 +10,16 @@ inline constexpr std::size_t kAudioEncoderExtraPackets = 8;
 
 CodecResult<void> ValidateAudioEncoderConfig(const AudioEncoderConfig& config);
 
-inline constexpr unsigned AudioEncoderBlockSamples(CodecId codec) { return codec == CodecId::Mp3 ? 1152 : 1024; }
+inline constexpr unsigned AudioEncoderBlockSamples(CodecId codec) {
+  return codec == CodecId::Opus ? 960 : codec == CodecId::Mp3 ? 1152 : 1024;
+}
+
+AudioEncodeFormat DescribeOpus(const AudioEncoderConfig& config, std::uint16_t pre_skip);
 
 // Describes the configured LC stream after platform output rate and channel negotiation has succeeded.
 AudioEncodeFormat DescribeAac(const AudioEncoderConfig& config);
 
-// Validates platform ASC and removes only the recognized SBR-absent extension from the public LC description.
+// Validates OpusHead or platform ASC and removes only the recognized SBR-absent extension from the public LC description.
 CodecResult<AudioEncodeFormat> ReadAudioEncodeFormat(std::span<const std::byte> description, const AudioEncoderConfig& config);
 
 CodecResult<void> ValidateAudioEncodeFormat(const AudioEncodeFormat& format, const AudioEncoderConfig& config);
@@ -26,7 +30,7 @@ CodecResult<std::size_t> ValidateVideoEncoderConfig(const VideoEncoderConfig& co
 // Copies active samples into tightly packed I420, NV12, P010, P210, or Ayuv16 storage without changing color values.
 void CopyVideoEncoderPixels(const VideoFrame& frame, VideoPixelFormat layout, std::span<std::byte> target);
 
-// Reads a configuration record or Annex B parameter sets for AVC/HEVC. ProRes takes an empty description.
+// Reads a configuration record or Annex B parameter sets for AVC/HEVC. VP9 and ProRes take an empty description.
 // An encoder that preserves the input YUV values can supply absent AVC color signaling from its configuration.
 CodecResult<VideoEncodeFormat> ReadVideoEncodeFormat(std::span<const std::byte> description, const VideoEncoderConfig& config,
     bool complete_avc_color = false);

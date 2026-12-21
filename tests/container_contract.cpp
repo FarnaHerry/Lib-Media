@@ -1578,7 +1578,8 @@ void EbmlRoundTrip(const fs::path& destination, std::string_view fixture, Contai
         "Matroska or WebM unexpectedly requires backpatching");
   auto output = Take(MediaMuxer::Open(Take(Path(destination).OpenWrite()), format, tracks, options));
   if (audio_only) {
-    auto legacy = Take(MediaMuxer::Open(Take(Path(destination.string() + ".coarse").OpenWrite()), format, tracks));
+    auto legacy = Take(MediaMuxer::Open(Take(Path(destination.string() + ".coarse").OpenWrite()), format, tracks,
+        {.ebml_timestamp_scale = std::chrono::milliseconds(1)}));
     auto short_packet = packets.front().front();
     short_packet.duration = MediaTimestamp{10, 1000};
     short_packet.discard_padding = MediaTimestamp{15, 1000};

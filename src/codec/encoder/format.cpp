@@ -27,6 +27,15 @@ CodecResult<void> ValidateAudioEncoderConfig(const AudioEncoderConfig& config) {
       limits.output_bytes < 16 * kAudioEncoderPacketBytes)
     return R::Failure(Error(CodecErrorCode::InvalidArgument, "Invalid audio encoder configuration or queue limits"));
   const bool interleaved = config.input.packing == AudioPacking::Interleaved;
+  if (config.codec == CodecId::Opus) {
+#if defined(_WIN32) && !defined(MEDIA_HAS_OPUS)
+    return R::Failure(Error(CodecErrorCode::Unsupported, "Opus encoding requires libopus on Windows"));
+#endif
+    if (!interleaved || config.input.sample_format != AudioSampleFormat::S16 || channels > 2 || rate != 48000 ||
+        config.bitrate < 6000 || config.bitrate > 510000)
+      return R::Failure(Error(CodecErrorCode::Unsupported, "Opus requires interleaved 48 kHz S16 mono/stereo and 6–510 kbps"));
+    return R::Success();
+  }
   if (config.codec == CodecId::Flac) {
 #ifdef MEDIA_HAS_FLAC_ENCODER
     if (!interleaved || rate < 8000 || rate > 192000)
@@ -58,6 +67,13 @@ CodecResult<void> ValidateAudioEncoderConfig(const AudioEncoderConfig& config) {
   return R::Success();
 }
 
+AudioEncodeFormat DescribeOpus(const AudioEncoderConfig& config, std::uint16_t pre_skip) {
+  const std::array<std::uint8_t, 19> head{'O','p','u','s','H','e','a','d',1,
+      std::uint8_t(config.input.ChannelCount()), std::uint8_t(pre_skip), std::uint8_t(pre_skip >> 8), 0x80, 0xbb};
+  const auto bytes = std::as_bytes(std::span(head));
+  return {48000, config.input.channel_layout, Bytes(bytes.begin(), bytes.end()), CodecId::Opus};
+}
+
 AudioEncodeFormat DescribeAac(const AudioEncoderConfig& config) {
   const auto index = config.input.sample_rate == 48000 ? 3u : 4u;
   const auto asc = (2u << 11) | (index << 7) | (config.input.ChannelCount() << 3);
@@ -68,6 +84,15 @@ CodecResult<void> ValidateAudioEncodeFormat(const AudioEncodeFormat& format, con
   using R = CodecResult<void>;
   if (format.codec == config.codec && format.sample_rate == config.input.sample_rate &&
       format.channel_layout == config.input.channel_layout) {
+    if (config.codec == CodecId::Opus) {
+      try {
+        const auto head = ParseOpus(format.initialization_data, ContainerErrorCode::InvalidData);
+        if (!head.family && head.channels == config.input.ChannelCount() && head.pre_skip < AudioEncoderBlockSamples(config.codec))
+          return R::Success();
+      } catch (const ContainerError& error) {
+        return R::Failure(Error(CodecErrorCode::InvalidData, error.message));
+      }
+    }
     if (config.codec == CodecId::Mp3 && format.initialization_data.empty()) return R::Success();
     if (config.codec == CodecId::Flac) {
       try {
@@ -90,6 +115,13 @@ CodecResult<void> ValidateAudioEncodeFormat(const AudioEncodeFormat& format, con
 
 CodecResult<AudioEncodeFormat> ReadAudioEncodeFormat(std::span<const std::byte> description, const AudioEncoderConfig& config) {
   using R = CodecResult<AudioEncodeFormat>;
+  if (config.codec == CodecId::Opus) {
+    if (description.size() != 19)
+      return R::Failure(Error(CodecErrorCode::InvalidData, "Expected a mapping-family-zero OpusHead"));
+    AudioEncodeFormat format{48000, config.input.channel_layout, Bytes(description.begin(), description.end()), CodecId::Opus};
+    auto valid = ValidateAudioEncodeFormat(format, config);
+    return valid.Succeeded() ? R::Success(std::move(format)) : R::Failure(valid.Error());
+  }
   // Some platform encoders append an explicit SBR-absent sync extension to the LC base description.
   if ((description.size() != 2 && description.size() != 5) || (description.size() == 5 &&
       (description[2] != std::byte{0x56} || description[3] != std::byte{0xe5} || description[4] != std::byte{0})))
@@ -394,7 +426,8 @@ std::size_t VideoEncoderWindow(const VideoEncoderConfig& config) {
 }
 
 std::uint32_t VideoEncoderBFrames(const VideoEncoderConfig& config) {
-  if (config.codec == CodecId::ProRes || config.codec == CodecId::Av1 || (config.codec == CodecId::H264 && config.profile == H264Profile::Baseline)) return 0;
+  if (config.codec == CodecId::ProRes || config.codec == CodecId::Av1 || config.codec == CodecId::Vp9 ||
+      (config.codec == CodecId::H264 && config.profile == H264Profile::Baseline)) return 0;
   return config.max_b_frames.value_or(static_cast<std::uint32_t>(std::min<std::size_t>(2, VideoEncoderWindow(config) - 2)));
 }
 
@@ -404,6 +437,10 @@ CodecResult<std::size_t> ValidateVideoEncoderConfig(const VideoEncoderConfig& co
   const bool avc = config.codec == CodecId::H264;
   const bool prores = config.codec == CodecId::ProRes;
   const bool av1 = config.codec == CodecId::Av1;
+  const bool vp9 = config.codec == CodecId::Vp9;
+#if !defined(MEDIA_HAS_VPX) && (defined(__APPLE__) || defined(_WIN32))
+  if (vp9) return R::Failure(Error(CodecErrorCode::Unsupported, "VP9 encoding requires libvpx on this platform"));
+#endif
 #ifndef MEDIA_HAS_AOM
   if (av1) return R::Failure(Error(CodecErrorCode::Unsupported, "AV1 encoding requires libaom"));
 #endif
@@ -415,7 +452,7 @@ CodecResult<std::size_t> ValidateVideoEncoderConfig(const VideoEncoderConfig& co
   if (config.peak_bitrate && (*config.peak_bitrate < config.bitrate || *config.peak_bitrate > INT32_MAX ||
       config.bitrate_mode == VideoBitrateMode::Constant))
     return R::Failure(Error(CodecErrorCode::InvalidArgument, "Peak bitrate requires variable rate control and a valid upper bound"));
-  if ((prores && config.bitrate_mode != VideoBitrateMode::Automatic) || ((prores || av1) && config.peak_bitrate))
+  if ((prores && config.bitrate_mode != VideoBitrateMode::Automatic) || ((prores || av1 || vp9) && config.peak_bitrate))
     return R::Failure(Error(CodecErrorCode::Unsupported, "Rate control is unavailable for this codec"));
   const bool ten_bit = input.pixel_format == VideoPixelFormat::P010;
   const bool p210 = input.pixel_format == VideoPixelFormat::P210;
@@ -435,18 +472,18 @@ CodecResult<std::size_t> ValidateVideoEncoderConfig(const VideoEncoderConfig& co
       (avc && !VideoProfileId(config.profile)) || !config.max_packet_bytes || config.max_packet_bytes > INT32_MAX ||
       !config.limits.input_items || config.limits.output_items < 2 ||
       config.max_packet_bytes > config.limits.output_bytes / 2 ||
-      (!avc && config.codec != CodecId::Hevc && !prores && !av1) ||
+      (!avc && config.codec != CodecId::Hevc && !prores && !av1 && !vp9) ||
       (avc && config.profile == H264Profile::Baseline && config.max_b_frames.value_or(0)))
     return R::Failure(Error(CodecErrorCode::InvalidArgument, "Invalid video encoder geometry, controls, or queue bounds"));
   const bool ayuv = input.pixel_format == VideoPixelFormat::Ayuv16;
-  if (av1 && (platform_storage || config.max_b_frames.value_or(0)))
-    return R::Failure(Error(CodecErrorCode::Unsupported, "AV1 encoding requires CPU frames without reorder delay"));
+  if ((av1 || vp9) && (platform_storage || config.max_b_frames.value_or(0)))
+    return R::Failure(Error(CodecErrorCode::Unsupported, "VP9 and AV1 encoding require CPU frames without reorder delay"));
   if (prores && (!ProResCodecType(config.prores_sample_entry) ||
       (IsProRes4444(config.prores_sample_entry) ? !ayuv : !p210) || platform_storage ||
       config.max_b_frames.value_or(0) || input.range == ColorRange::Full))
     return R::Failure(Error(CodecErrorCode::Unsupported, "ProRes requires video-range CPU pixels matching its sample entry"));
   if (input.visible != VideoRectangle{0, 0, input.width, input.height} || (!prores && (p210 || ayuv)) ||
-      (avc && ten_bit) ||
+      ((avc || vp9) && ten_bit) ||
       input.aspect_width != input.aspect_height || input.rotation != VideoRotation::None ||
       input.primaries == ColorPrimaries::BT2020 || input.matrix == ColorMatrix::BT2020 ||
       input.transfer == ColorTransfer::PQ || input.transfer == ColorTransfer::HLG ||
@@ -523,6 +560,10 @@ void CopyVideoEncoderPixels(const VideoFrame& frame, VideoPixelFormat layout, st
 CodecResult<VideoEncodeFormat> ReadVideoEncodeFormat(std::span<const std::byte> description, const VideoEncoderConfig& config,
     bool complete_avc_color) {
   using R = CodecResult<VideoEncodeFormat>;
+  if (config.codec == CodecId::Vp9) {
+    if (!description.empty()) return R::Failure(Error(CodecErrorCode::InvalidData, "Unexpected VP9 initialization data"));
+    return R::Success({config.input.width, config.input.height, config.input.visible, {}, CodecId::Vp9});
+  }
   if (config.codec == CodecId::ProRes) {
     if (!description.empty()) return R::Failure(Error(CodecErrorCode::InvalidData, "ProRes does not use initialization data"));
     return R::Success({config.input.width, config.input.height, config.input.visible, {}, CodecId::ProRes,
@@ -619,6 +660,16 @@ CodecResult<Bytes> NormalizeVideoEncoderPacket(std::span<const std::byte> bytes,
 
 CodecResult<VideoEncoderPicture> InspectVideoEncoderPacket(const EncodedPacket& packet, const VideoEncodeFormat& format) {
   using R = CodecResult<VideoEncoderPicture>;
+  if (format.codec == CodecId::Vp9) {
+    const auto bytes = packet.data.AsBytes();
+    const auto visible = Vp9PacketDisplays(bytes);
+    if (!visible.Succeeded()) return R::Failure(visible.Error());
+    if (!visible.Value()) return R::Failure(Error(CodecErrorCode::InvalidData, "VP9 output has no visible picture"));
+    const bool key = (std::to_integer<unsigned>(bytes.front()) & 0x0c) == 0;
+    if (key && (bytes.size() < 9 || bytes[1] != std::byte{0x49} || bytes[2] != std::byte{0x83} || bytes[3] != std::byte{0x42}))
+      return R::Failure(Error(CodecErrorCode::InvalidData, "Invalid VP9 key frame sync code"));
+    return R::Success({.key_frame = key});
+  }
   if (format.codec == CodecId::ProRes) {
     const auto header = ValidateProResFrame(packet.data.AsBytes(), format.width, format.height, IsProRes4444(format.sample_entry));
     if (!header.Succeeded()) return R::Failure(header.Error());

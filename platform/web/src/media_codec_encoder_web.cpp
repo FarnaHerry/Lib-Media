@@ -24,6 +24,7 @@ public:
     config_ = config;
     config_.wakeup = {}; config_.cleanup_completed = {};
     auto options = val::object();
+    options.set("opus", config.codec == CodecId::Opus);
     options.set("rate", config.input.sample_rate); options.set("channels", config.input.ChannelCount()); options.set("bitrate", config.bitrate);
     id_ = bridge_.call<unsigned>("open", options);
     return CodecResult<void>::Success();
@@ -65,7 +66,7 @@ public:
     }
     const auto length = value["data"]["length"].as<std::size_t>();
     if (!length || length > kAudioEncoderPacketBytes)
-      return R::Failure(Error(CodecErrorCode::ResourceExhausted, "WebCodecs AAC output exceeds 64 KiB"));
+      return R::Failure(Error(CodecErrorCode::ResourceExhausted, "WebCodecs audio output exceeds 64 KiB"));
     EncodedPacket packet{Own(Copy(value["data"])), {static_cast<std::int64_t>(value["pts"].as<double>()), 1000000}, std::nullopt, std::nullopt, true};
     return R::Success(std::move(packet));
   }
@@ -118,6 +119,7 @@ public:
     options.set("window", static_cast<unsigned>(VideoEncoderWindow(config)));
     options.set("profile", config.profile == H264Profile::Baseline ? 66 : config.profile == H264Profile::Main ? 77 : 100);
     options.set("maxB", config.max_b_frames ? val(*config.max_b_frames) : val::null());
+    options.set("vp9", config.codec == CodecId::Vp9);
     options.set("hevc", config.codec == CodecId::Hevc);
     options.set("layout", platform ? "Opaque" : config.input.pixel_format == VideoPixelFormat::P010 ? "P010" :
         config.input.pixel_format == VideoPixelFormat::NV12 ? "NV12" : "I420");
@@ -182,6 +184,8 @@ public:
       return R::Success(std::nullopt);
     }
     if (value["kind"].as<std::string>() == "format") {
+      if (config_.codec == CodecId::Vp9)
+        return R::Success(VideoEncodeFormat{config_.input.width, config_.input.height, config_.input.visible, {}, CodecId::Vp9});
       const auto size = value["description"]["length"].as<unsigned>();
       if (!size || size > 65536) return R::Failure(Error(CodecErrorCode::ResourceExhausted, "Video configuration exceeds 64 KiB"));
       auto bytes = Copy(value["description"]);
@@ -196,7 +200,8 @@ public:
     if (!size || size > config_.max_packet_bytes)
       return R::Failure(Error(CodecErrorCode::ResourceExhausted, "WebCodecs access unit exceeds the packet bound"));
     auto bytes = Copy(value["data"]);
-    auto normalized = NormalizeVideoEncoderPacket(bytes, length_size_, config_.max_packet_bytes, config_.codec);
+    auto normalized = config_.codec == CodecId::Vp9 ? CodecResult<Bytes>::Success(std::move(bytes)) :
+        NormalizeVideoEncoderPacket(bytes, length_size_, config_.max_packet_bytes, config_.codec);
     if (!normalized.Succeeded()) return R::Failure(normalized.Error());
     const auto pts = static_cast<std::int64_t>(value["pts"].as<double>());
     pending_frames_.erase(pts);

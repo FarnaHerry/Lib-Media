@@ -313,6 +313,23 @@ void Validation() {
   }
 }
 
+void Vp9Validation() {
+  auto config = Config();
+  config.codec = CodecId::Vp9;
+  config.max_b_frames = 1;
+  Check(!ValidateVideoEncoderConfig(config).Succeeded(), "VP9 accepted a reorder window");
+  config.max_b_frames = 0;
+  config.input.pixel_format = VideoPixelFormat::P010;
+  Check(!ValidateVideoEncoderConfig(config).Succeeded(), "VP9 profile 0 accepted P010 input");
+  config.input.pixel_format = VideoPixelFormat::I420;
+  const auto format = ReadVideoEncodeFormat({}, config);
+  Check(format.Succeeded() && format->codec == CodecId::Vp9, "VP9 required AVC configuration");
+  EncodedPacket packet{.data = Own({std::byte{0x82}, std::byte{0x49}})};
+  Check(!InspectVideoEncoderPacket(packet, format.Value()).Succeeded(), "VP9 accepted a truncated key frame");
+  packet.data = Own({std::byte{0x84}});
+  Check(!InspectVideoEncoderPacket(packet, format.Value()).Succeeded(), "VP9 encoder accepted invisible output");
+}
+
 void RateControl() {
   auto config = Config();
   config.bitrate_mode = VideoBitrateMode::Variable;
@@ -368,7 +385,7 @@ void AvcLevels() {
 
 int main() {
   try {
-    Validation(); RateControl(); AvcLevels(); ReorderingAndTiming(); RetentionAndReset(); StartupAndFailure(); WakeupClose();
+    Validation(); Vp9Validation(); RateControl(); AvcLevels(); ReorderingAndTiming(); RetentionAndReset(); StartupAndFailure(); WakeupClose();
     std::cout << "H.264 queue, reorder identity, DTS, retained storage, reset, isolation, and cleanup contracts passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

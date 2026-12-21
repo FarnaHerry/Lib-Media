@@ -117,13 +117,20 @@ struct WrittenCue {
   std::uint64_t block;
 };
 
+std::int64_t DefaultScale(std::span<const MediaTrack> tracks) {
+  if (tracks.size() == 1 && tracks.front().descriptions.front().codec == CodecId::Vorbis) return 1000;
+  // A millisecond grid rounds the common 6.5 ms Opus delay by 24 samples in some readers.
+  for (const auto& track : tracks)
+    if (track.descriptions.front().codec == CodecId::Opus) return 100000;
+  return DefaultTimestampScale;
+}
+
 class MatroskaWriter final : public ContainerWriter {
 public:
   MatroskaWriter(ContainerOutput stream, ContainerFormat format, std::span<const MediaTrack> tracks,
                  const MediaMuxerOptions& options)
       : ContainerWriter(std::move(stream), tracks), webm_(format == ContainerFormat::WebM),
-        scale_(options.ebml_timestamp_scale.value_or(std::chrono::nanoseconds{
-            tracks.size() == 1 && tracks.front().descriptions.front().codec == CodecId::Vorbis ? 1000 : DefaultTimestampScale}).count()),
+        scale_(options.ebml_timestamp_scale.value_or(std::chrono::nanoseconds{DefaultScale(tracks)}).count()),
         states_(tracks.size()) {
     const auto& metadata = options.matroska_metadata;
     for (std::size_t i = 0; i < tracks.size(); ++i) {

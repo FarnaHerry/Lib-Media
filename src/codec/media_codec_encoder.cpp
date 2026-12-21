@@ -5,6 +5,9 @@
 namespace huxerui::media {
 namespace {
 auto AudioBackend(CodecId codec) {
+#ifdef MEDIA_HAS_OPUS
+  if (codec == CodecId::Opus) return detail::MakeOpusEncoderBackend;
+#endif
 #ifdef MEDIA_HAS_FLAC_ENCODER
   if (codec == CodecId::Flac) return detail::MakeFlacEncoderBackend;
 #endif
@@ -90,6 +93,9 @@ CodecResult<void> AudioEncoder::Reset() { return state_ ? state_->Reset() : Clos
 void AudioEncoder::Close() noexcept { if (state_) state_->Close(); }
 namespace {
 auto VideoBackend(const VideoEncoderConfig& config) {
+#ifdef MEDIA_HAS_VPX
+  if (config.codec == CodecId::Vp9) return detail::MakeVp9EncoderBackend;
+#endif
 #ifdef MEDIA_HAS_AOM
   if (config.codec == CodecId::Av1) return detail::MakeAv1EncoderBackend;
 #endif

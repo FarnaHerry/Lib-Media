@@ -10,24 +10,24 @@
     if (!state.active || state.error) return;
     try {
       if (!state.allowance || !Number.isSafeInteger(chunk.timestamp) || !chunk.byteLength || chunk.byteLength > 65536)
-        throw new Error('AAC output exceeds reserved packet capacity or timestamp range');
+        throw new Error('Audio output exceeds reserved packet capacity or timestamp range');
       --state.allowance;
       const config = metadata && metadata.decoderConfig;
       if (config) {
-        if (config.codec !== 'mp4a.40.2' || config.sampleRate !== state.rate || config.numberOfChannels !== state.channels || !config.description)
-          throw new Error('WebCodecs changed the AAC-LC stream format');
+        if (config.codec !== state.codec || config.sampleRate !== state.rate || config.numberOfChannels !== state.channels || !config.description)
+          throw new Error('WebCodecs changed the audio stream format');
         const source = config.description;
         const description = ArrayBuffer.isView(source)
           ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength) : new Uint8Array(source);
-        if (description.length !== 2 && description.length !== 5) throw new Error('Unsupported AAC initialization data');
+        if (state.codec === 'opus' ? description.length !== 19 : description.length !== 2 && description.length !== 5) throw new Error('Unsupported audio initialization data');
         if (state.description && (state.description.length !== description.length || state.description.some((v, i) => v !== description[i])))
-          throw new Error('AAC initialization data changed during encoding');
+          throw new Error('Audio initialization data changed during encoding');
         if (!state.description) {
           state.description = description.slice();
           state.output.push({kind: 'format', description: state.description});
         }
       }
-      if (!state.description) throw new Error('AAC output precedes initialization data');
+      if (!state.description) throw new Error('Audio output precedes initialization data');
       const data = new Uint8Array(chunk.byteLength);
       chunk.copyTo(data);
       state.output.push({kind: 'packet', data, pts: chunk.timestamp});
@@ -37,17 +37,17 @@
     open(options) {
       const id = nextId++;
       const state = {active: true, ready: false, flushed: false, error: '', output: [], allowance: 0,
-        started: false, rate: options.rate, channels: options.channels};
+        started: false, codec: options.opus ? 'opus' : 'mp4a.40.2', rate: options.rate, channels: options.channels};
       sessions.set(id, state);
       if (!root.AudioEncoder || !root.AudioData) { fail(state, 'WebCodecs AudioEncoder/AudioData is unavailable'); return id; }
-      const config = {codec: 'mp4a.40.2', sampleRate: options.rate, numberOfChannels: options.channels,
-        bitrate: options.bitrate, aac: {format: 'aac'}};
+      const config = {codec: state.codec, sampleRate: options.rate, numberOfChannels: options.channels,
+        bitrate: options.bitrate, ...(options.opus ? {opus: {format: 'opus', frameDuration: 20000}} : {aac: {format: 'aac'}})};
       try {
         root.AudioEncoder.isConfigSupported(config).then(support => {
           if (!state.active) return;
           if (!support.supported || support.config.codec !== config.codec || support.config.sampleRate !== config.sampleRate ||
               support.config.numberOfChannels !== config.numberOfChannels)
-            throw new Error('WebCodecs does not support the AAC encoder configuration');
+            throw new Error('WebCodecs does not support the audio encoder configuration');
           state.encoder = new root.AudioEncoder({output: (chunk, metadata) => output(state, chunk, metadata), error: error => fail(state, error)});
           state.encoder.configure(config);
           state.ready = true;
@@ -104,6 +104,23 @@
     if (state.active && !state.error) state.error = String(error && error.message || error);
   }
   function codec(options) {
+    if (options.vp9) {
+      const picture = options.width * options.height, edge = Math.max(options.width, options.height);
+      const rate = picture * options.rateNumerator / options.rateDenominator;
+      // VP9 profile 0 level bounds for picture size, sample rate, kbps and longest edge.
+      const levels = [
+        [10, 36864, 829440, 200, 512], [11, 73728, 2764800, 800, 768],
+        [20, 122880, 4608000, 1800, 960], [21, 245760, 9216000, 3600, 1344],
+        [30, 552960, 20736000, 7200, 2048], [31, 983040, 36864000, 12000, 2752],
+        [40, 2228224, 83558400, 18000, 4160], [41, 2228224, 160432128, 30000, 4160],
+        [50, 8912896, 311951360, 60000, 8384], [51, 8912896, 588251136, 120000, 8384],
+        [52, 8912896, 1176502272, 180000, 8384], [60, 35651584, 1176502272, 180000, 16832],
+        [61, 35651584, 2353004544, 240000, 16832], [62, 35651584, 4706009088, 480000, 16832]
+      ];
+      const level = levels.find(v => picture <= v[1] && rate <= v[2] && options.bitrate <= v[3] * 1000 && edge <= v[4]);
+      if (!level) throw new Error('VP9 geometry, frame rate, or bit rate exceeds level limits');
+      return 'vp09.00.' + level[0] + '.08';
+    }
     if (options.hevc) {
       const picture = options.width * options.height;
       const rate = picture * options.rateNumerator / options.rateDenominator;
@@ -164,7 +181,14 @@
         throw new Error('Video output exceeds reserved capacity or timestamp range');
       --state.pending;
       const config = metadata && metadata.decoderConfig;
-      if (config) {
+      if (state.options.vp9) {
+        if (config && !/^vp09\.00\.\d{2}\.08(?:\.|$)/i.test(config.codec))
+          throw new Error('WebCodecs changed the VP9 profile or bit depth');
+        if (!state.description) {
+          state.description = new Uint8Array();
+          state.output.push({kind: 'format', description: state.description});
+        }
+      } else if (config) {
         const codec = state.options.hevc ? /^(hvc1|hev1)\./i : /^avc[13]\./i;
         if (!config.description || !codec.test(config.codec))
           throw new Error('WebCodecs did not provide initialization data for the requested video codec');
@@ -207,20 +231,20 @@
       sessions.set(id, state);
       try {
         if (!root.VideoEncoder || !root.VideoFrame) throw new Error('WebCodecs VideoEncoder/VideoFrame is unavailable');
-        if (options.maxB !== null && (options.hevc || options.profile !== 66 || options.maxB !== 0))
+        if (options.maxB !== null && (options.hevc || (!options.vp9 && options.profile !== 66) || options.maxB !== 0))
           throw new Error('WebCodecs cannot enforce the requested numeric B-picture bound');
         const config = {codec: codec(options), width: options.width, height: options.height,
           framerate: options.rateNumerator / options.rateDenominator, bitrate: options.bitrate,
           latencyMode: options.realtime ? 'realtime' : 'quality',
           ...(options.acceleration && {hardwareAcceleration: options.acceleration}),
-          ...(options.mode && {bitrateMode: options.mode}), ...(options.hevc ? {hevc: {format: 'hevc'}} : {avc: {format: 'avc'}})};
+          ...(options.mode && {bitrateMode: options.mode}), ...(options.vp9 ? {} : options.hevc ? {hevc: {format: 'hevc'}} : {avc: {format: 'avc'}})};
         root.VideoEncoder.isConfigSupported(config).then(support => {
           if (!state.active) return;
           if (!support.supported || support.config.codec.toLowerCase() !== config.codec.toLowerCase() ||
               support.config.width !== config.width || support.config.height !== config.height ||
               support.config.latencyMode !== config.latencyMode ||
               (options.mode && support.config.bitrateMode !== options.mode) ||
-              (options.hevc ? (support.config.hevc?.format ?? 'hevc') !== 'hevc' : support.config.avc?.format !== 'avc'))
+              (!options.vp9 && (options.hevc ? (support.config.hevc?.format ?? 'hevc') !== 'hevc' : support.config.avc?.format !== 'avc')))
             throw new Error('WebCodecs does not support the requested video configuration');
           if (options.layout === 'P010') {
             const probe = new root.VideoFrame(new Uint8Array(12), {format: 'I420P10', codedWidth: 2, codedHeight: 2, timestamp: 0});

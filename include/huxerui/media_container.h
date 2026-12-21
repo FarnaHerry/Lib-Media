@@ -524,7 +524,8 @@ struct MediaMuxerOptions {
   ContainerLayout layout = ContainerLayout::Default;
   /// Tags and cover art for native FLAC, MP3, or regular single-audio MP4.
   std::optional<MediaAudioMetadata> audio_metadata;
-  /// Positive nanoseconds per Matroska or WebM Segment tick. Defaults to one millisecond, or one microsecond for audio-only Vorbis.
+  /// Positive nanoseconds per Matroska or WebM Segment tick. Defaults to 100 microseconds with Opus,
+  /// one microsecond for audio-only Vorbis, and one millisecond otherwise.
   /// To copy the source clock, pass MediaDemuxer::EbmlTimestampScale(). Other output formats require absence.
   std::optional<std::chrono::nanoseconds> ebml_timestamp_scale;
   /// Metadata for Matroska output. Pass the original track attributes to preserve UID targets.

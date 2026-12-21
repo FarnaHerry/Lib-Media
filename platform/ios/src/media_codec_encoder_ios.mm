@@ -31,27 +31,31 @@ public:
     input.mBytesPerFrame = input.mBytesPerPacket = input.mChannelsPerFrame * 2;
     input.mFramesPerPacket = 1;
     output.mSampleRate = input.mSampleRate;
-    output.mFormatID = kAudioFormatMPEG4AAC;
-    output.mFormatFlags = kMPEG4Object_AAC_LC;
+    const bool opus = config.codec == CodecId::Opus;
+    const auto codec = opus ? kAudioFormatOpus : kAudioFormatMPEG4AAC;
+    output.mFormatID = codec;
+    output.mFormatFlags = opus ? 0 : kMPEG4Object_AAC_LC;
     output.mChannelsPerFrame = input.mChannelsPerFrame;
-    output.mFramesPerPacket = 1024;
+    output.mFramesPerPacket = AudioEncoderBlockSamples(config.codec);
     auto status = AudioConverterNew(&input, &output, &converter_);
-    if (status) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Cannot create AAC AudioConverter", std::to_string(status)));
+    if (status) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Cannot create AudioConverter", std::to_string(status)));
     UInt32 bitrate = config.bitrate;
     status = AudioConverterSetProperty(converter_, kAudioConverterEncodeBitRate, sizeof(bitrate), &bitrate);
-    if (status) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AudioConverter rejected AAC bitrate", std::to_string(status)));
+    if (status) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AudioConverter rejected bitrate", std::to_string(status)));
     UInt32 size = sizeof(output);
     status = AudioConverterGetProperty(converter_, kAudioConverterCurrentOutputStreamDescription, &size, &output);
-    if (status || output.mFormatID != kAudioFormatMPEG4AAC || output.mSampleRate != input.mSampleRate ||
-        output.mChannelsPerFrame != input.mChannelsPerFrame || output.mFramesPerPacket != 1024)
-      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AudioConverter changed AAC stream format", std::to_string(status)));
+    if (status || output.mFormatID != codec || output.mSampleRate != input.mSampleRate ||
+        output.mChannelsPerFrame != input.mChannelsPerFrame || output.mFramesPerPacket != AudioEncoderBlockSamples(config.codec))
+      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AudioConverter changed stream format", std::to_string(status)));
     UInt32 maximum = 0; size = sizeof(maximum);
     status = AudioConverterGetProperty(converter_, kAudioConverterPropertyMaximumOutputPacketSize, &size, &maximum);
     if (status || !maximum || maximum > kAudioEncoderPacketBytes)
-      return CodecResult<void>::Failure(Error(CodecErrorCode::ResourceExhausted, "AudioConverter AAC scratch exceeds 64 KiB", std::to_string(status)));
+      return CodecResult<void>::Failure(Error(CodecErrorCode::ResourceExhausted, "AudioConverter scratch exceeds 64 KiB", std::to_string(status)));
     scratch_.resize(maximum);
     input_.reserve(4096); borrowed_.reserve(4096);
     priming_ = ReadPriming();
+    if (opus && (!priming_ || *priming_ >= output.mFramesPerPacket))
+      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AudioConverter did not report a usable Opus delay"));
     return CodecResult<void>::Success();
   }
 
@@ -64,7 +68,11 @@ public:
   CodecResult<std::optional<AudioEncoderBackendOutput>> Poll() override {
     using R = CodecResult<std::optional<AudioEncoderBackendOutput>>;
     if (eos_) return R::Success(std::nullopt);
-    if (!described_) { described_ = true; return R::Success(DescribeAac(config_)); }
+    if (!described_) {
+      described_ = true;
+      if (config_.codec == CodecId::Opus) return R::Success(DescribeOpus(config_, std::uint16_t(*priming_)));
+      return R::Success(DescribeAac(config_));
+    }
     if (input_offset_ == input_.size() && !finished_) return R::Success(std::nullopt);
     AudioBufferList output{};
     output.mNumberBuffers = 1;
@@ -72,26 +80,26 @@ public:
     AudioStreamPacketDescription description{};
     UInt32 packets = 1;
     const auto status = AudioConverterFillComplexBuffer(converter_, Input, this, &packets, &output, &description);
-    if (status && status != NeedInput) return R::Failure(AudioConverterError(status, "AudioConverter AAC encoding failed"));
+    if (status && status != NeedInput) return R::Failure(AudioConverterError(status, "AudioConverter encoding failed"));
     if (packets) {
       if (packets != 1 || description.mStartOffset < 0 || !description.mDataByteSize ||
           std::uint64_t(description.mStartOffset) > scratch_.size() ||
           description.mDataByteSize > scratch_.size() - std::size_t(description.mStartOffset) ||
-          (description.mVariableFramesInPacket && description.mVariableFramesInPacket != 1024))
-        return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter returned an invalid AAC packet"));
+          (description.mVariableFramesInPacket && description.mVariableFramesInPacket != AudioEncoderBlockSamples(config_.codec)))
+        return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter returned an invalid audio packet"));
       const auto first = scratch_.begin() + description.mStartOffset;
       const auto delay = priming_.value_or(0);
       if (encoded_samples_ > INT64_MAX || delay > INT64_MAX)
-        return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter AAC timeline overflow"));
+        return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter timeline overflow"));
       EncodedPacket packet{Own(Bytes(first, first + description.mDataByteSize)),
           {std::int64_t(encoded_samples_) - std::int64_t(delay), config_.input.sample_rate}, std::nullopt, std::nullopt, true};
-      encoded_samples_ += 1024;
+      encoded_samples_ += AudioEncoderBlockSamples(config_.codec);
       return R::Success(std::move(packet));
     }
     if (finished_ && input_offset_ == input_.size() && status != NeedInput) {
       const auto final_priming = ReadPriming();
       if (priming_ && final_priming && priming_ != final_priming)
-        return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter changed AAC priming during encoding"));
+        return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter changed priming during encoding"));
       eos_ = true;
       // Packet rounding and library fill are included by the shared final sample accounting.
       return R::Success(AudioEncoderEnd{final_priming, std::nullopt});
@@ -108,7 +116,7 @@ public:
     OSStatus status = noErr;
     if (converter_) { status = AudioConverterDispose(converter_); converter_ = nullptr; }
     Bytes{}.swap(input_); Bytes{}.swap(borrowed_); Bytes{}.swap(scratch_);
-    return status ? CodecResult<void>::Failure(AudioConverterError(status, "Cannot dispose AAC AudioConverter")) : CodecResult<void>::Success();
+    return status ? CodecResult<void>::Failure(AudioConverterError(status, "Cannot dispose AudioConverter")) : CodecResult<void>::Success();
   }
 private:
   static constexpr OSStatus NeedInput = 'wait';

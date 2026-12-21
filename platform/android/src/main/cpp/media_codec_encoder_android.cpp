@@ -1,4 +1,5 @@
 #include "codec/encoder/backend.h"
+#include "container/container_io.h"
 #include "media_codec_android.h"
 #include "media_video_android.h"
 
@@ -20,23 +21,24 @@ public:
   CodecResult<void> Open(const AudioEncoderConfig& config) override {
     config_ = config;
     config_.wakeup = {}; config_.cleanup_completed = {};
-    codec_ = AMediaCodec_createEncoderByType("audio/mp4a-latm");
-    if (!codec_) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "No Android AAC encoder"));
+    const auto* mime = config.codec == CodecId::Opus ? "audio/opus" : "audio/mp4a-latm";
+    codec_ = AMediaCodec_createEncoderByType(mime);
+    if (!codec_) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "No Android audio encoder"));
     auto* format = AMediaFormat_new();
-    if (!format) return CodecResult<void>::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot allocate AAC MediaFormat"));
-    AMediaFormat_setString(format, "mime", "audio/mp4a-latm");
+    if (!format) return CodecResult<void>::Failure(Error(CodecErrorCode::ResourceExhausted, "Cannot allocate audio MediaFormat"));
+    AMediaFormat_setString(format, "mime", mime);
     AMediaFormat_setInt32(format, "sample-rate", config.input.sample_rate);
     AMediaFormat_setInt32(format, "channel-count", config.input.ChannelCount());
     AMediaFormat_setInt32(format, "pcm-encoding", 2);
-    AMediaFormat_setInt32(format, "aac-profile", 2);
+    if (config.codec == CodecId::Aac) AMediaFormat_setInt32(format, "aac-profile", 2);
     AMediaFormat_setInt32(format, "bitrate", config.bitrate);
     AMediaFormat_setInt32(format, "max-input-size", 4096);
     auto status = AMediaCodec_configure(codec_, format, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
     const auto deleted = AMediaFormat_delete(format);
-    if (status != AMEDIA_OK) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Android rejected AAC encoder configuration", std::to_string(status)));
+    if (status != AMEDIA_OK) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Android rejected audio encoder configuration", std::to_string(status)));
     if (deleted != AMEDIA_OK) return CodecResult<void>::Failure(MediaCodecError(deleted, "Cannot release encoder MediaFormat"));
     status = AMediaCodec_start(codec_);
-    if (status != AMEDIA_OK) return CodecResult<void>::Failure(MediaCodecError(status, "Cannot start AAC encoder"));
+    if (status != AMEDIA_OK) return CodecResult<void>::Failure(MediaCodecError(status, "Cannot start audio encoder"));
     started_ = true;
     return CodecResult<void>::Success();
   }
@@ -62,20 +64,20 @@ public:
       if (!result.Succeeded()) return R::Failure(result.Error());
       return TakeFormat();
     }
-    if (index < 0) return R::Failure(MediaCodecError(static_cast<media_status_t>(index), "Cannot dequeue AAC output"));
+    if (index < 0) return R::Failure(MediaCodecError(static_cast<media_status_t>(index), "Cannot dequeue audio output"));
     auto result = R::Success(std::nullopt);
     if (info.size < 0 || std::uint32_t(info.size) > kAudioEncoderPacketBytes)
-      result = R::Failure(Error(CodecErrorCode::ResourceExhausted, "Android AAC packet exceeds 64 KiB"));
+      result = R::Failure(Error(CodecErrorCode::ResourceExhausted, "Android audio packet exceeds 64 KiB"));
     else if (info.size) {
       // NDK output pointers start at the valid data; use the declared size, as in the decoder adapter.
       const auto* bytes = AMediaCodec_getOutputBuffer(codec_, index, nullptr);
-      if (!bytes) result = R::Failure(Error(CodecErrorCode::InvalidData, "Android AAC output is missing"));
+      if (!bytes) result = R::Failure(Error(CodecErrorCode::InvalidData, "Android audio output is missing"));
       else if (info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) {
-        auto parsed = ReadAudioEncodeFormat({reinterpret_cast<const std::byte*>(bytes), std::size_t(info.size)}, config_);
+        auto parsed = Description({reinterpret_cast<const std::byte*>(bytes), std::size_t(info.size)});
         if (!parsed.Succeeded()) result = R::Failure(parsed.Error());
-        else if (format_ && *format_ != parsed.Value()) result = R::Failure(Error(CodecErrorCode::InvalidData, "Android AAC initialization data changed"));
+        else if (format_ && *format_ != parsed.Value()) result = R::Failure(Error(CodecErrorCode::InvalidData, "Android audio initialization data changed"));
         else { format_ = std::move(parsed).Value(); result = TakeFormat(); }
-      } else if (!format_) result = R::Failure(Error(CodecErrorCode::InvalidData, "Android AAC packet precedes initialization data"));
+      } else if (!format_) result = R::Failure(Error(CodecErrorCode::InvalidData, "Android audio packet precedes initialization data"));
       else {
         const auto* first = reinterpret_cast<const std::byte*>(bytes);
         EncodedPacket packet{Own(Bytes(first, first + info.size)), {info.presentationTimeUs, 1000000}, std::nullopt, std::nullopt, true};
@@ -84,7 +86,7 @@ public:
       }
     }
     const auto released = AMediaCodec_releaseOutputBuffer(codec_, index, false);
-    if (released != AMEDIA_OK) return R::Failure(MediaCodecError(released, "Cannot release AAC output buffer"));
+    if (released != AMEDIA_OK) return R::Failure(MediaCodecError(released, "Cannot release audio output buffer"));
     if (!result.Succeeded()) return result;
     if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
       auto updated = ReadFormat();
@@ -96,7 +98,7 @@ public:
 
   CodecResult<SubmitStatus> Finish() override {
     const auto pts = MediaTimestamp{input_end_, config_.input.sample_rate}.Rescale(1000000);
-    if (!pts) return CodecResult<SubmitStatus>::Failure(Error(CodecErrorCode::InvalidData, "AAC EOS timestamp exceeds MediaCodec range"));
+    if (!pts) return CodecResult<SubmitStatus>::Failure(Error(CodecErrorCode::InvalidData, "Audio EOS timestamp exceeds MediaCodec range"));
     return Queue({}, pts->ticks, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
   }
 
@@ -105,10 +107,10 @@ public:
     if (codec_) {
       if (started_) {
         const auto status = AMediaCodec_stop(codec_);
-        if (status != AMEDIA_OK) failure = MediaCodecError(status, "Cannot stop AAC encoder");
+        if (status != AMEDIA_OK) failure = MediaCodecError(status, "Cannot stop audio encoder");
       }
       const auto status = AMediaCodec_delete(codec_); codec_ = nullptr;
-      if (status != AMEDIA_OK) failure = MediaCodecError(status, "Cannot delete AAC encoder");
+      if (status != AMEDIA_OK) failure = MediaCodecError(status, "Cannot delete audio encoder");
     }
     pending_.reset();
     return failure ? CodecResult<void>::Failure(*failure) : CodecResult<void>::Success();
@@ -119,7 +121,7 @@ private:
     using R = CodecResult<SubmitStatus>;
     const auto index = AMediaCodec_dequeueInputBuffer(codec_, 0);
     if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) return R::Success(SubmitStatus::WouldBlock);
-    if (index < 0) return R::Failure(MediaCodecError(static_cast<media_status_t>(index), "Cannot dequeue AAC input"));
+    if (index < 0) return R::Failure(MediaCodecError(static_cast<media_status_t>(index), "Cannot dequeue audio input"));
     if (!pcm.empty()) {
       std::size_t capacity = 0;
       auto* bytes = AMediaCodec_getInputBuffer(codec_, index, &capacity);
@@ -127,28 +129,41 @@ private:
       std::memcpy(bytes, pcm.data(), pcm.size());
     }
     const auto status = AMediaCodec_queueInputBuffer(codec_, index, 0, pcm.size(), static_cast<std::uint64_t>(pts), flags);
-    if (status != AMEDIA_OK) return R::Failure(MediaCodecError(status, "Cannot queue AAC input"));
+    if (status != AMEDIA_OK) return R::Failure(MediaCodecError(status, "Cannot queue audio input"));
     return R::Success(SubmitStatus::Accepted);
+  }
+
+  CodecResult<AudioEncodeFormat> Description(std::span<const std::byte> bytes) const {
+    // MediaCodec can wrap OpusHead, codec delay and seek preroll in length-delimited sections.
+    if (config_.codec == CodecId::Opus && bytes.size() >= 16 && std::memcmp(bytes.data(), "AOPUSHDR", 8) == 0) {
+      const auto size = Number<std::uint64_t>(bytes, 8, true);
+      if (size != 19 || size > bytes.size() - 16)
+        return CodecResult<AudioEncodeFormat>::Failure(Error(CodecErrorCode::InvalidData, "Invalid Android Opus header length"));
+      bytes = bytes.subspan(16, size);
+    }
+    return ReadAudioEncodeFormat(bytes, config_);
   }
 
   CodecResult<void> ReadFormat() {
     auto* output_format = AMediaCodec_getOutputFormat(codec_);
-    if (!output_format) return CodecResult<void>::Failure(Error(CodecErrorCode::InvalidData, "Android AAC format is missing"));
+    if (!output_format) return CodecResult<void>::Failure(Error(CodecErrorCode::InvalidData, "Android audio format is missing"));
     std::unique_ptr<AMediaFormat, decltype(&AMediaFormat_delete)> owner(output_format, AMediaFormat_delete);
     auto check = [&](const char* key, std::int32_t expected) {
       std::int32_t value;
       return !AMediaFormat_getInt32(output_format, key, &value) || value == expected;
     };
     if (!check("sample-rate", config_.input.sample_rate) || !check("channel-count", config_.input.ChannelCount()) ||
-        !check("aac-profile", 2))
-      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Android changed the AAC encoder configuration"));
+        (config_.codec == CodecId::Aac && !check("aac-profile", 2)))
+      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Android changed the audio encoder configuration"));
     void* data = nullptr; std::size_t size = 0;
     if (AMediaFormat_getBuffer(output_format, "csd-0", &data, &size)) {
-      auto parsed = ReadAudioEncodeFormat({static_cast<const std::byte*>(data), size}, config_);
+      if (!data) return CodecResult<void>::Failure(Error(CodecErrorCode::InvalidData, "Missing audio codec configuration"));
+      auto parsed = Description({static_cast<const std::byte*>(data), size});
       if (!parsed.Succeeded()) return CodecResult<void>::Failure(parsed.Error());
-      if (format_ && *format_ != parsed.Value()) return CodecResult<void>::Failure(Error(CodecErrorCode::InvalidData, "Android AAC format changed"));
+      if (format_ && *format_ != parsed.Value()) return CodecResult<void>::Failure(Error(CodecErrorCode::InvalidData, "Android audio format changed"));
       format_ = std::move(parsed).Value();
     }
+    if (config_.codec == CodecId::Opus) return CodecResult<void>::Success();
     std::int32_t count;
     if (AMediaFormat_getInt32(output_format, "encoder-delay", &count) && count >= 0) priming_ = count;
     if (AMediaFormat_getInt32(output_format, "encoder-padding", &count) && count >= 0) padding_ = count;
@@ -181,25 +196,26 @@ public:
     __system_property_get("ro.build.version.sdk", version);
     const auto api = std::strtol(version, nullptr, 10);
     const bool hevc = config.codec == CodecId::Hevc;
+    const bool vp9 = config.codec == CodecId::Vp9;
     const bool surface_input = config.input_storage == VideoStorage::Platform;
     const bool ten_bit = config.input.pixel_format == VideoPixelFormat::P010;
-    const bool baseline = !hevc && config.profile == H264Profile::Baseline;
-    const auto* mime = hevc ? "video/hevc" : "video/avc";
+    const bool baseline = config.codec == CodecId::H264 && config.profile == H264Profile::Baseline;
+    const auto* mime = vp9 ? "video/x-vnd.on2.vp9" : hevc ? "video/hevc" : "video/avc";
     input_format_ = reinterpret_cast<AMediaFormat* (*)(AMediaCodec*)>(dlsym(RTLD_DEFAULT, "AMediaCodec_getInputFormat"));
     set_parameters_ = reinterpret_cast<media_status_t (*)(AMediaCodec*, const AMediaFormat*)>(dlsym(RTLD_DEFAULT, "AMediaCodec_setParameters"));
     if (api < 28 || !input_format_ || !set_parameters_)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Video encoding requires Android API 28 or later"));
     if (ten_bit && api < 33)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "P010 encoding requires Android API 33 or later"));
-    if (api < 29 && !baseline && config.max_b_frames)
+    if (api < 29 && !baseline && !vp9 && config.max_b_frames)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "A numeric B-picture bound requires Android API 29 or later"));
     if (config.peak_bitrate)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "MediaCodec has no portable peak bitrate control"));
-    const auto levels = AndroidVideoLevels(config);
+    const auto levels = vp9 ? std::vector<std::int32_t>{0} : AndroidVideoLevels(config);
     if (levels.empty())
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Video configuration exceeds codec level limits"));
-    const char* preferred = config.acceleration == VideoAcceleration::PreferSoftware ?
-        (hevc ? "c2.android.hevc.encoder" : "c2.android.avc.encoder") : nullptr;
+    const char* software = vp9 ? "c2.android.vp9.encoder" : hevc ? "c2.android.hevc.encoder" : "c2.android.avc.encoder";
+    const char* preferred = config.acceleration == VideoAcceleration::PreferSoftware ? software : nullptr;
     if (preferred) codec_ = AMediaCodec_createCodecByName(preferred);
     if (!codec_) {
       preferred = nullptr;
@@ -224,11 +240,11 @@ public:
     if (config.realtime) AMediaFormat_setInt32(format, "priority", 0);
     AMediaFormat_setFloat(format, "frame-rate", float(config.frame_rate_numerator) / config.frame_rate_denominator);
     AMediaFormat_setFloat(format, "i-frame-interval", float(config.key_frame_interval) * config.frame_rate_denominator / config.frame_rate_numerator);
-    AMediaFormat_setInt32(format, "profile", hevc ? (ten_bit ? 2 : 1) :
+    if (!vp9) AMediaFormat_setInt32(format, "profile", hevc ? (ten_bit ? 2 : 1) :
         baseline ? 1 : config.profile == H264Profile::Main ? 2 : 8);
     frame_bytes_ = std::size_t(row) * config.input.height * 3 / 2;
     if (!surface_input) AMediaFormat_setInt32(format, "max-input-size", static_cast<std::int32_t>(frame_bytes_));
-    if (!baseline) {
+    if (!baseline && !vp9) {
       if (api >= 29) AMediaFormat_setInt32(format, "max-bframes", VideoEncoderBFrames(config));
       else AMediaFormat_setInt32(format, "latency", config.max_b_frames ? 1 : static_cast<std::int32_t>(VideoEncoderWindow(config) - 1));
     }
@@ -252,10 +268,9 @@ public:
       codec_ = AMediaCodec_createEncoderByType(mime);
       if (codec_) configured = Configure(format, levels);
     }
-    if (!configured.Succeeded() && configured.Error().code == CodecErrorCode::Unsupported && (baseline || hevc)) {
+    if (!configured.Succeeded() && configured.Error().code == CodecErrorCode::Unsupported && (baseline || hevc || vp9)) {
       // A vendor encoder can advertise byte-buffer input and still reject the configuration.
-      const char* candidates[]{hevc ? "c2.android.hevc.encoder" : "c2.android.avc.encoder",
-          hevc ? nullptr : "OMX.google.h264.encoder"};
+      const char* candidates[]{software, vp9 ? "OMX.google.vp9.encoder" : hevc ? nullptr : "OMX.google.h264.encoder"};
       for (const char* name : candidates) {
         if (!name) break;
         if (preferred && std::strcmp(preferred, name) == 0) continue;
@@ -363,7 +378,9 @@ public:
           const auto* first = reinterpret_cast<const std::byte*>(data);
           partial_.insert(partial_.end(), first, first + info.size);
           if (!(info.flags & AMEDIACODEC_BUFFER_FLAG_PARTIAL_FRAME)) {
-            auto normalized = NormalizeVideoEncoderPacket(partial_, 0, config_.max_packet_bytes, config_.codec); partial_.clear();
+            auto normalized = config_.codec == CodecId::Vp9 ? CodecResult<Bytes>::Success(std::move(partial_)) :
+                NormalizeVideoEncoderPacket(partial_, 0, config_.max_packet_bytes, config_.codec);
+            partial_.clear();
             if (!normalized.Succeeded()) result = R::Failure(normalized.Error());
             else {
               auto described = ReadFormat();
@@ -440,7 +457,7 @@ private:
     media_status_t status = AMEDIA_ERROR_UNSUPPORTED;
     bool attempted = false;
     for (const auto level : levels) {
-      AMediaFormat_setInt32(format, "level", level);
+      if (level) AMediaFormat_setInt32(format, "level", level);
       if (info && supported(info, format) == 0) continue;
       if (attempted) {
         // A failed configure can leave vendor component state unsuitable for retry.
@@ -472,6 +489,7 @@ private:
         (reorder_depth < 0 || std::uint32_t(reorder_depth) > *config_.max_b_frames))
       return R::Failure(Error(CodecErrorCode::Unsupported, "Android changed the requested video reorder depth",
           std::to_string(reorder_depth)));
+    if (config_.codec == CodecId::Vp9) return ReadVideoEncodeFormat({}, config_);
     Bytes description;
     for (const char* key : {"csd-0", "csd-1", "csd-2"}) {
       void* data = nullptr; std::size_t size = 0;

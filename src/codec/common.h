@@ -17,6 +17,9 @@ CodecError Error(CodecErrorCode code, std::string message, std::string platform 
 
 BufferReference Own(Bytes bytes);
 
+// Checks the VP9 profile and superframe index and reports whether the packet displays a picture.
+CodecResult<bool> Vp9PacketDisplays(std::span<const std::byte> bytes);
+
 // Reads the shared two-byte AAC-LC description used by encoder output and decoder input.
 CodecResult<AacConfig> ParseAac(std::span<const std::byte> bytes);
 struct AvcConfig {

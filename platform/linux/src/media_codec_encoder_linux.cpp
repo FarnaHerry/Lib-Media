@@ -24,12 +24,14 @@ public:
     source_ = gst_element_factory_make("appsrc", nullptr);
     sink_ = gst_element_factory_make("appsink", nullptr);
     auto* convert = gst_element_factory_make("audioconvert", nullptr);
-    auto* encoder = gst_element_factory_make("avenc_aac", nullptr);
-    auto* parser = gst_element_factory_make("aacparse", nullptr);
-    if (!pipeline_ || !source_ || !sink_ || !convert || !encoder || !parser) {
+    const bool opus = config.codec == CodecId::Opus;
+    auto* encoder = gst_element_factory_make(opus ? "opusenc" : "avenc_aac", nullptr);
+    auto* parser = opus ? nullptr : gst_element_factory_make("aacparse", nullptr);
+    if (!pipeline_ || !source_ || !sink_ || !convert || !encoder || (!opus && !parser)) {
       for (auto* element : {source_, sink_, convert, encoder, parser}) if (element) gst_object_unref(element);
       source_ = sink_ = nullptr;
-      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AAC encoding requires the GStreamer app, audioconvert, avenc_aac and aacparse plugins"));
+      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, opus ? "GStreamer Opus encoding requires opusenc" :
+          "AAC encoding requires the GStreamer app, audioconvert, avenc_aac and aacparse plugins"));
     }
     g_object_set(source_, "format", GST_FORMAT_TIME, "block", FALSE, "max-buffers", guint64(8),
         "max-bytes", guint64(8 * 4096), "is-live", FALSE, nullptr);
@@ -39,18 +41,21 @@ public:
     auto* input = gst_caps_new_simple("audio/x-raw", "format", G_TYPE_STRING, GST_AUDIO_NE(S16),
         "layout", G_TYPE_STRING, "interleaved", "rate", G_TYPE_INT, gint(config.input.sample_rate),
         "channels", G_TYPE_INT, gint(config.input.ChannelCount()), nullptr);
-    auto* output = gst_caps_new_simple("audio/mpeg", "mpegversion", G_TYPE_INT, 4, "stream-format", G_TYPE_STRING, "raw",
+    if (opus) g_object_set(encoder, "frame-size", 20, nullptr);
+    auto* output = opus ? gst_caps_new_empty_simple("audio/x-opus") :
+        gst_caps_new_simple("audio/mpeg", "mpegversion", G_TYPE_INT, 4, "stream-format", G_TYPE_STRING, "raw",
         "profile", G_TYPE_STRING, "lc", "rate", G_TYPE_INT, gint(config.input.sample_rate),
         "channels", G_TYPE_INT, gint(config.input.ChannelCount()), nullptr);
     gst_app_src_set_caps(GST_APP_SRC(source_), input);
     gst_app_sink_set_caps(GST_APP_SINK(sink_), output);
     gst_caps_unref(input); gst_caps_unref(output);
-    gst_bin_add_many(GST_BIN(pipeline_), source_, convert, encoder, parser, sink_, nullptr);
-    if (!gst_element_link_many(source_, convert, encoder, parser, sink_, nullptr))
-      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "GStreamer rejected the AAC encoder configuration"));
+    gst_bin_add_many(GST_BIN(pipeline_), source_, convert, encoder, sink_, parser, nullptr);
+    if (!(opus ? gst_element_link_many(source_, convert, encoder, sink_, nullptr) :
+          gst_element_link_many(source_, convert, encoder, parser, sink_, nullptr)))
+      return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "GStreamer rejected the audio encoder configuration"));
     bus_ = gst_element_get_bus(pipeline_);
     if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
-      return CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot start GStreamer AAC encoding"));
+      return CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot start GStreamer audio encoding"));
     return CodecResult<void>::Success();
   }
 
@@ -84,7 +89,7 @@ public:
     if (message) {
       GError* error = nullptr; gchar* debug = nullptr;
       gst_message_parse_error(message, &error, &debug);
-      auto failure = Error(CodecErrorCode::PlatformFailure, error ? error->message : "AAC encoding failed", debug ? debug : "");
+      auto failure = Error(CodecErrorCode::PlatformFailure, error ? error->message : "Audio encoding failed", debug ? debug : "");
       if (error) g_error_free(error);
       g_free(debug); gst_message_unref(message);
       return R::Failure(std::move(failure));
@@ -100,11 +105,13 @@ public:
     std::unique_ptr<GstSample, decltype(&gst_sample_unref)> owner(sample, gst_sample_unref);
     auto* buffer = gst_sample_get_buffer(sample);
     if (!buffer || !GST_BUFFER_PTS_IS_VALID(buffer) || GST_BUFFER_PTS(buffer) > INT64_MAX)
-      return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer AAC output has no valid PTS"));
+      return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer audio output has no valid PTS"));
     const auto size = gst_buffer_get_size(buffer);
     if (!size || size > kAudioEncoderPacketBytes)
-      return R::Failure(Error(CodecErrorCode::ResourceExhausted, "GStreamer AAC packet exceeds 64 KiB"));
-    const auto* meta = gst_buffer_get_audio_clipping_meta(buffer);
+      return R::Failure(Error(CodecErrorCode::ResourceExhausted, "GStreamer audio packet exceeds 64 KiB"));
+    const bool opus = config_.codec == CodecId::Opus;
+    // OpusHead already accounts for the clipping described by the first buffer.
+    const auto* meta = opus ? nullptr : gst_buffer_get_audio_clipping_meta(buffer);
     std::optional<std::uint64_t> start, end;
     if (meta) {
       auto samples = [this, meta](guint64 value) -> std::optional<std::uint64_t> {
@@ -116,17 +123,17 @@ public:
       };
       start = samples(meta->start); end = samples(meta->end);
       if (!start || !end || *start > 1024 || *end > 1024)
-        return R::Failure(Error(CodecErrorCode::Unsupported, "Unsupported GStreamer AAC clipping metadata"));
+        return R::Failure(Error(CodecErrorCode::Unsupported, "Unsupported GStreamer audio clipping metadata"));
     }
     if (!packet_count_ && start) priming_ = start;
     padding_ = end;
     auto pts = MediaTimestamp{std::int64_t(GST_BUFFER_PTS(buffer)), GST_SECOND}.Rescale(config_.input.sample_rate);
-    if (!pts) return R::Failure(Error(CodecErrorCode::InvalidData, "AAC timestamp exceeds sample range"));
+    if (!pts) return R::Failure(Error(CodecErrorCode::InvalidData, "Audio timestamp exceeds sample range"));
     if (start) pts->ticks -= std::int64_t(*start);
     EncodedPacket packet;
     Bytes bytes(size);
     if (gst_buffer_extract(buffer, 0, bytes.data(), size) != size)
-      return R::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot copy GStreamer AAC packet"));
+      return R::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot copy GStreamer audio packet"));
     packet.data = Own(std::move(bytes)); packet.pts = *pts; packet.key_frame = true;
     // Audio DTS is optional. Keep it absent when the GStreamer buffer does not supply it.
     if (GST_BUFFER_DTS_IS_VALID(buffer) && GST_BUFFER_DTS(buffer) <= INT64_MAX)
@@ -134,21 +141,23 @@ public:
     ++packet_count_;
     auto* caps = gst_sample_get_caps(sample);
     const auto* structure = caps ? gst_caps_get_structure(caps, 0) : nullptr;
-    const auto* value = structure ? gst_structure_get_value(structure, "codec_data") : nullptr;
+    const auto* value = structure ? gst_structure_get_value(structure, opus ? "streamheader" : "codec_data") : nullptr;
+    if (opus && value && GST_VALUE_HOLDS_ARRAY(value) && gst_value_array_get_size(value))
+      value = gst_value_array_get_value(value, 0);
     if (!value || !GST_VALUE_HOLDS_BUFFER(value))
-      return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer AAC initialization data is missing"));
+      return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer audio initialization data is missing"));
     auto* description = gst_value_get_buffer(value);
     const auto init_size = gst_buffer_get_size(description);
-    if (init_size != 2 && init_size != 5)
-      return R::Failure(Error(CodecErrorCode::Unsupported, "Unsupported GStreamer AAC initialization data"));
-    std::byte init[5]{};
+    if (opus ? init_size != 19 : init_size != 2 && init_size != 5)
+      return R::Failure(Error(CodecErrorCode::Unsupported, "Unsupported GStreamer audio initialization data"));
+    std::byte init[19]{};
     if (gst_buffer_extract(description, 0, init, init_size) != init_size)
-      return R::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot read GStreamer AAC initialization data"));
+      return R::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot read GStreamer audio initialization data"));
     auto described = ReadAudioEncodeFormat(std::span(init).first(init_size), config_);
     if (!described.Succeeded()) return R::Failure(described.Error());
     auto format = std::move(described).Value();
     if (format_ && *format_ != format)
-      return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer AAC format changed during encoding"));
+      return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer audio format changed during encoding"));
     if (!format_) {
       format_ = format;
       pending_ = std::move(packet);
@@ -173,7 +182,7 @@ public:
     }
     if (bus_) { gst_object_unref(bus_); bus_ = nullptr; }
     pending_.reset();
-    return failed ? CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot stop GStreamer AAC encoder")) : CodecResult<void>::Success();
+    return failed ? CodecResult<void>::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot stop GStreamer audio encoder")) : CodecResult<void>::Success();
   }
 private:
   AudioEncoderConfig config_;
@@ -197,8 +206,9 @@ public:
   CodecResult<void> Open(const VideoEncoderConfig& config) override {
     config_ = config; config_.wakeup = {}; config_.cleanup_completed = {};
     const bool hevc = config.codec == CodecId::Hevc;
+    const bool vp9 = config.codec == CodecId::Vp9;
     const bool ten_bit = config.input.pixel_format == VideoPixelFormat::P010;
-    if (config.bitrate_mode == VideoBitrateMode::Constant || config.peak_bitrate)
+    if ((!vp9 && config.bitrate_mode == VideoBitrateMode::Constant) || config.peak_bitrate)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "GStreamer video supports average bitrate control only"));
     if (config.frame_rate_numerator > INT32_MAX || config.frame_rate_denominator > INT32_MAX)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "GStreamer frame-rate components exceed signed integer range"));
@@ -211,17 +221,16 @@ public:
     pipeline_ = gst_pipeline_new(nullptr);
     source_ = gst_element_factory_make("appsrc", nullptr);
     sink_ = gst_element_factory_make("appsink", nullptr);
-    encoder_ = gst_element_factory_make(hevc ? "x265enc" : "x264enc", nullptr);
-    auto* parser = gst_element_factory_make(hevc ? "h265parse" : "h264parse", nullptr);
-    auto* convert = hevc ? gst_element_factory_make("videoconvert", nullptr) : nullptr;
+    encoder_ = gst_element_factory_make(vp9 ? "vp9enc" : hevc ? "x265enc" : "x264enc", nullptr);
+    auto* parser = vp9 ? nullptr : gst_element_factory_make(hevc ? "h265parse" : "h264parse", nullptr);
+    auto* convert = hevc || vp9 ? gst_element_factory_make("videoconvert", nullptr) : nullptr;
     auto* bitrate_property = encoder_ ? g_object_class_find_property(G_OBJECT_GET_CLASS(encoder_), "bitrate") : nullptr;
-    if (!pipeline_ || !source_ || !sink_ || !parser || (hevc && !convert) || !G_IS_PARAM_SPEC_UINT(bitrate_property)) {
+    if (!pipeline_ || !source_ || !sink_ || !encoder_ || (!vp9 && (!parser || !G_IS_PARAM_SPEC_UINT(bitrate_property))) ||
+        ((hevc || vp9) && !convert)) {
       for (auto* element : {source_, sink_, encoder_, parser, convert}) if (element) gst_object_unref(element);
       source_ = sink_ = encoder_ = nullptr;
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Required GStreamer video elements or bitrate control are unavailable"));
     }
-    const auto* bitrate_range = G_PARAM_SPEC_UINT(bitrate_property);
-    const auto target_kbps = std::clamp(guint((config.bitrate + 500u) / 1000u), bitrate_range->minimum, bitrate_range->maximum);
     const auto window = VideoEncoderWindow(config);
     row_bytes_ = config.input.width * (ten_bit ? 2 : 1);
     frame_bytes_ = std::size_t(row_bytes_) * config.input.height * 3 / 2;
@@ -231,7 +240,12 @@ public:
         "enable-last-sample", FALSE, "wait-on-eos", FALSE, nullptr);
     const auto bframes = VideoEncoderBFrames(config);
     guint actual_bframes = bframes;
-    if (hevc) {
+    if (vp9) {
+      g_object_set(encoder_, "target-bitrate", gint(config.bitrate), "lag-in-frames", 0, "auto-alt-ref", FALSE,
+          "deadline", gint64(config.realtime ? 1 : 1000000), "cpu-used", config.realtime ? 7 : 4,
+          "keyframe-max-dist", gint(config.key_frame_interval), "dropframe-threshold", 0, nullptr);
+      gst_util_set_object_arg(G_OBJECT(encoder_), "end-usage", config.bitrate_mode == VideoBitrateMode::Constant ? "cbr" : "vbr");
+    } else if (hevc) {
       gst_util_set_object_arg(G_OBJECT(encoder_), "speed-preset", "ultrafast");
       gst_util_set_object_arg(G_OBJECT(encoder_), "tune", "zerolatency");
       const auto options = "open-gop=0:scenecut=0:frame-threads=1:bframes=" + std::to_string(bframes);
@@ -243,7 +257,11 @@ public:
           "cabac", config.profile != H264Profile::Baseline, "dct8x8", config.profile == H264Profile::High, nullptr);
       g_object_get(encoder_, "bframes", &actual_bframes, nullptr);
     }
-    g_object_set(encoder_, "bitrate", target_kbps, nullptr);
+    if (!vp9) {
+      const auto* range = G_PARAM_SPEC_UINT(bitrate_property);
+      const auto kbps = std::clamp(guint((config.bitrate + 500u) / 1000u), range->minimum, range->maximum);
+      g_object_set(encoder_, "bitrate", kbps, nullptr);
+    }
     auto* input = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, ten_bit ? "P010_10LE" : "NV12",
         "width", G_TYPE_INT, gint(config.input.width), "height", G_TYPE_INT, gint(config.input.height),
         "framerate", GST_TYPE_FRACTION, gint(config.frame_rate_numerator), gint(config.frame_rate_denominator),
@@ -264,17 +282,18 @@ public:
       if (text) { gst_caps_set_simple(input, "colorimetry", G_TYPE_STRING, text, nullptr); g_free(text); }
     }
     const char* profile = hevc ? (ten_bit ? "main-10" : "main") : config.profile == H264Profile::Baseline ? "baseline" : config.profile == H264Profile::Main ? "main" : "high";
-    auto* output = gst_caps_new_simple(hevc ? "video/x-h265" : "video/x-h264", "stream-format", G_TYPE_STRING, hevc ? "hvc1" : "avc",
+    auto* output = vp9 ? gst_caps_new_simple("video/x-vp9", "profile", G_TYPE_STRING, "0", nullptr) :
+        gst_caps_new_simple(hevc ? "video/x-h265" : "video/x-h264", "stream-format", G_TYPE_STRING, hevc ? "hvc1" : "avc",
         "alignment", G_TYPE_STRING, "au", "profile", G_TYPE_STRING, profile, nullptr);
     gst_app_src_set_caps(GST_APP_SRC(source_), input); gst_app_sink_set_caps(GST_APP_SINK(sink_), output);
     gst_caps_unref(input); gst_caps_unref(output);
-    gst_bin_add_many(GST_BIN(pipeline_), source_, encoder_, parser, sink_, nullptr);
+    gst_bin_add_many(GST_BIN(pipeline_), source_, encoder_, sink_, parser, nullptr);
     bool linked;
     if (convert) {
       gst_bin_add(GST_BIN(pipeline_), convert);
       auto* raw = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, ten_bit ? "I420_10LE" : "I420", nullptr);
       linked = gst_element_link(source_, convert) && gst_element_link_filtered(convert, encoder_, raw) &&
-          gst_element_link_many(encoder_, parser, sink_, nullptr);
+          (vp9 ? gst_element_link(encoder_, sink_) : gst_element_link_many(encoder_, parser, sink_, nullptr));
       gst_caps_unref(raw);
     } else {
       linked = gst_element_link_many(source_, encoder_, parser, sink_, nullptr);
@@ -350,22 +369,26 @@ public:
     const auto dts = GST_BUFFER_DTS_IS_VALID(buffer) ? time(GST_BUFFER_DTS(buffer)) : std::optional<MediaTimestamp>{};
     if (!pts || (GST_BUFFER_DTS_IS_VALID(buffer) && !dts))
       return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer video timestamps exceed the session range"));
-    auto* caps = gst_sample_get_caps(sample);
-    const auto* structure = caps ? gst_caps_get_structure(caps, 0) : nullptr;
-    const auto* value = structure ? gst_structure_get_value(structure, "codec_data") : nullptr;
-    if (!value || !GST_VALUE_HOLDS_BUFFER(value))
-      return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer video configuration is missing"));
-    auto* description = gst_value_get_buffer(value);
-    const auto init_size = gst_buffer_get_size(description);
-    if (!init_size || init_size > 65536)
-      return R::Failure(Error(CodecErrorCode::ResourceExhausted, "video configuration exceeds 64 KiB"));
-    Bytes init(init_size);
-    if (gst_buffer_extract(description, 0, init.data(), init.size()) != init.size())
-      return R::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot read video configuration"));
+    const bool vp9 = config_.codec == CodecId::Vp9;
+    Bytes init;
+    if (!vp9) {
+      auto* caps = gst_sample_get_caps(sample);
+      const auto* structure = caps ? gst_caps_get_structure(caps, 0) : nullptr;
+      const auto* value = structure ? gst_structure_get_value(structure, "codec_data") : nullptr;
+      if (!value || !GST_VALUE_HOLDS_BUFFER(value))
+        return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer video configuration is missing"));
+      auto* description = gst_value_get_buffer(value);
+      const auto init_size = gst_buffer_get_size(description);
+      if (!init_size || init_size > 65536)
+        return R::Failure(Error(CodecErrorCode::ResourceExhausted, "video configuration exceeds 64 KiB"));
+      init.resize(init_size);
+      if (gst_buffer_extract(description, 0, init.data(), init.size()) != init.size())
+        return R::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot read video configuration"));
+      if (init.front() != std::byte{1})
+        return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer did not return a configuration record"));
+    }
     auto described = ReadVideoEncodeFormat(init, config_);
     if (!described.Succeeded()) return R::Failure(described.Error());
-    if (init.front() != std::byte{1}) return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer did not return a configuration record"));
-    const auto length_size = (std::to_integer<unsigned>(init[config_.codec == CodecId::Hevc ? 21 : 4]) & 3) + 1;
     if (format_ && *format_ != described.Value())
       return R::Failure(Error(CodecErrorCode::Unsupported, "GStreamer video configuration changed"));
     const auto size = gst_buffer_get_size(buffer);
@@ -374,8 +397,10 @@ public:
     GstMapInfo map{};
     if (!gst_buffer_map(buffer, &map, GST_MAP_READ))
       return R::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot map GStreamer video output"));
-    auto normalized = NormalizeVideoEncoderPacket({reinterpret_cast<const std::byte*>(map.data), map.size},
-        length_size, config_.max_packet_bytes, config_.codec);
+    const std::span bytes{reinterpret_cast<const std::byte*>(map.data), map.size};
+    const auto length_size = vp9 ? 0 : (std::to_integer<unsigned>(init[config_.codec == CodecId::Hevc ? 21 : 4]) & 3) + 1;
+    auto normalized = vp9 ? CodecResult<Bytes>::Success(Bytes(bytes.begin(), bytes.end())) :
+        NormalizeVideoEncoderPacket(bytes, length_size, config_.max_packet_bytes, config_.codec);
     gst_buffer_unmap(buffer, &map);
     if (!normalized.Succeeded()) return R::Failure(normalized.Error());
     EncodedPacket packet{Own(std::move(normalized).Value()), *pts, dts, std::nullopt, false};

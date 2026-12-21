@@ -23,6 +23,9 @@ public:
 };
 using AudioEncoderFactory = std::function<std::unique_ptr<AudioEncoderBackend>()>;
 std::unique_ptr<AudioEncoderBackend> MakeAudioEncoderBackend();
+#ifdef MEDIA_HAS_OPUS
+std::unique_ptr<AudioEncoderBackend> MakeOpusEncoderBackend();
+#endif
 #ifdef MEDIA_HAS_FLAC_ENCODER
 std::unique_ptr<AudioEncoderBackend> MakeFlacEncoderBackend();
 #endif
@@ -52,6 +55,9 @@ public:
 };
 using VideoEncoderFactory = std::function<std::unique_ptr<VideoEncoderBackend>()>;
 std::unique_ptr<VideoEncoderBackend> MakeVideoEncoderBackend();
+#ifdef MEDIA_HAS_VPX
+std::unique_ptr<VideoEncoderBackend> MakeVp9EncoderBackend();
+#endif
 #ifdef MEDIA_HAS_AOM
 std::unique_ptr<VideoEncoderBackend> MakeAv1EncoderBackend();
 #endif

@@ -410,7 +410,10 @@ B pictures. WAVE, ADTS, and MOV PCM can derive timing from sample counts and val
 values against that grid.
 
 Matroska and WebM use a shared Segment tick, independent of `MediaTrack::timescale`. Set
-`MediaMuxerOptions::ebml_timestamp_scale` to the desired nanoseconds per tick. The default is 1 ms.
+`MediaMuxerOptions::ebml_timestamp_scale` to the desired nanoseconds per tick. The default is 100 µs for tracks that
+include Opus, 1 µs for audio-only Vorbis, and 1 ms otherwise. The Opus grid represents a 6.5 ms delay
+exactly and avoids rounding it by 24 samples in readers that express the delay in Segment ticks.
+An explicit scale always takes precedence.
 For packet copy, pass `MediaDemuxer::EbmlTimestampScale()` to that option and retain each track's
 `default_duration`. This preserves Block times on the source grid and implicit durations even when those
 durations are not whole ticks. When separating laced packets, choose a finer tick if their derived starts
@@ -422,6 +425,23 @@ Audio keeps its codec sample clock, for example when copying compatible AAC to M
 The writer preserves decode order per track. WebM also requires nondecreasing stored Block times. A fine grid
 can require more Clusters because relative Block timestamps are signed 16-bit values. Output uses a single
 Segment and one packet per Block. `Finish()` writes video sync Cues or Cues for audio-only output.
+
+### Encoding VP9 and Opus
+
+Use [VideoEncoder and AudioEncoder](media-codec.md#vp9-and-opus-encoding) to produce complete packets.
+For WebM or Matroska, create a VP9 sample description with the coded dimensions and no initialization data.
+Preserve packet PTS, duration and `key_frame` as `sync_sample`. Use a finer Segment tick when fractional video
+timing requires it. Ogg takes only the Opus track.
+
+For all three containers, copy the encoder's OpusHead, 48000 Hz sample rate, and channel count into the
+audio description. Leave `priming_samples` absent to use OpusHead, or set it to the same pre-skip.
+Preserve negative preroll. Ogg starts the audible stream at zero, so subtract any nonzero PCM input origin
+from the Opus PTS before writing. Keep the Opus packet duration at 960 samples. On the final packet set
+`discard_padding` to the summary's positive `padding_samples` at 48000 Hz. Omit it when padding is zero.
+Call `EndTrack(id)` without additional trim. The writer maps the trim to the final Ogg granule or an EBML
+DiscardPadding element. [Ogg Opus granule positions](https://www.rfc-editor.org/rfc/rfc7845.html#section-4)
+
+### Packet copy and interleaving
 
 To copy VP8 or VP9 with Opus between WebM and MKV, pass the tracks, packet timing, sync marks, and signed trim
 to the destination muxer. `ValidateOutput()` checks the requested mapping. The Frames example reopens

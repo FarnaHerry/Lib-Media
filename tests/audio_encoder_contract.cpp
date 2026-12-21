@@ -240,6 +240,16 @@ void Validation() {
   auto extended = format.initialization_data; extended.insert(extended.end(), {std::byte{0x56}, std::byte{0xe5}, std::byte{0}});
   Check(ReadAudioEncodeFormat(extended, config).Value() == format, "LC extension not normalized");
   extended.back() = std::byte{1}; Check(!ReadAudioEncodeFormat(extended, config).Succeeded(), "Unknown ASC extension accepted");
+
+  config.codec = CodecId::Opus;
+  config.input.sample_rate = 44100;
+  Check(!ValidateAudioEncoderConfig(config).Succeeded(), "Opus accepted a non-48 kHz clock");
+  config.input.sample_rate = 48000;
+  auto head = DescribeOpus(config, 120).initialization_data;
+  Check(ReadAudioEncodeFormat(head, config).Succeeded(), "Opus rejected a valid alternate pre-skip");
+  head[9] = std::byte{3};
+  Check(!ReadAudioEncodeFormat(head, config).Succeeded(), "Opus accepted inconsistent channels");
+  Check(!ReadAudioEncodeFormat({}, config).Succeeded(), "Opus invented a missing stream description");
 }
 
 #if defined(MEDIA_HAS_FLAC_ENCODER) || defined(MEDIA_HAS_MP3_ENCODER)

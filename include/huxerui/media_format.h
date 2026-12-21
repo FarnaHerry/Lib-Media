@@ -86,7 +86,7 @@ enum class AudioChannelLayout {
 ///
 /// Derive channel count and bytes per channel sample with ChannelCount() and BytesPerSample(). Set a positive
 /// sample_rate before using a default-constructed format in an AudioFrame, AudioDecoderConfig, or AudioEncoderConfig.
-/// AudioEncoderConfig additionally requires S16 representation and interleaved packing.
+/// AudioEncoderConfig requires interleaved packing and S16 samples, with F32 also available for FLAC.
 struct AudioFormat {
   /// Positive sample rate in samples per second per channel. The default zero is unset.
   std::uint32_t sample_rate = 0;
@@ -187,7 +187,7 @@ struct EncodedPacket {
   std::optional<MediaTimestamp> duration;
   /// Marks a random-access unit. Set it on the first video packet after Create() or Reset() and supply an
   /// AVC IDR, HEVC IDR/CRA/BLA, VP8/VP9/AV1 key frame, or an independently decodable ProRes frame.
-  /// AudioEncoder and ProRes output always set this flag. H.264 and HEVC output set it on IDR pictures.
+  /// Opus, AAC, FLAC, and ProRes output always set this flag. VP9 sets it on key frames. MP3 marks reservoir restarts.
   bool key_frame = false;
 };
 

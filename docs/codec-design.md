@@ -1,6 +1,6 @@
 # Codec and decoded-playback design
 
-The shared CPU media values, AAC/AVC decoders, AAC-LC/H.264 encoders, and six-platform PCM playback are
+The shared media values, codec sessions including VP9 and Opus encoding, and six-platform PCM playback are
 implemented. The [codec guide](media-codec.md) records platform validation and the encoder limitations. The
 [PCM acceptance section](#first-implementation-and-acceptance) records playback validation and the remaining work.
 
@@ -149,6 +149,11 @@ Encoder output configuration is delivered before packets that depend on it. Pack
 priming/padding metadata must survive adaptation where reported. Missing DTS or trimming metadata stays explicitly
 unknown; it must not be fabricated from PTS. Initial encoder support may reject frame reordering if DTS cannot be
 reliably represented by the backend.
+
+VP9 encoding preserves a one-to-one mapping between accepted CPU pictures and visible packets. The shared
+encoder restores the original rational PTS and duration after matching the backend timestamp. Opus uses a
+48 kHz sample counter with the actual pre-skip from OpusHead. The container stores initial delay and
+final packet trim separately. See [VP9 and Opus encoding](media-codec.md#vp9-and-opus-encoding).
 
 ## Storage and bounded memory
 
