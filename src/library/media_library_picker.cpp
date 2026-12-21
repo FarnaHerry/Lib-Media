@@ -75,14 +75,14 @@ ImageVariant Icon(PickerIcon kind) {
 
 ButtonStyle DefaultPickerButton(ButtonStyle style, bool primary, const ThemeSpec& theme) {
   const auto& colors = theme.colors;
-  style.background = primary ? colors.primary : colors.secondary_container;
-  style.label_style.foreground = primary ? colors.on_primary : colors.on_secondary_container;
+  style.normal.background = primary ? colors.primary : colors.secondary_container;
+  style.normal.foreground = primary ? colors.on_primary : colors.on_secondary_container;
   style.label_style.font = style.label_style.font.WithWeight(FontWeight::Medium);
-  style.disabled_background = colors.surface_container_highest;
-  style.disabled_label = colors.on_surface_variant;
+  style.disabled.background = colors.surface_container_highest;
+  style.disabled.foreground = colors.on_surface_variant;
   style.minimum_height = 40;
   style.padding = EdgeInsets::Symmetric(20, 8);
-  style.corner_radii = CornerRadii(theme.shapes.full);
+  style.normal.corner_radii = CornerRadii(theme.shapes.full);
   return style;
 }
 
@@ -103,14 +103,14 @@ ButtonStyle ManageButtonStyle(const MediaLibraryPickerStyle& style, const Button
   auto disabled_background = colors.primary_container;
   disabled_background.alpha *= theme.interactions.disabled_opacity;
   auto button = inherited;
-  button.background = colors.primary_container;
-  button.label_style.foreground = colors.on_primary_container;
+  button.normal.background = colors.primary_container;
+  button.normal.foreground = colors.on_primary_container;
   button.label_style.font = button.label_style.font.WithSize(13.0F).WithWeight(FontWeight::Medium);
-  button.disabled_background = disabled_background;
-  button.disabled_label = colors.on_surface_variant;
+  button.disabled.background = disabled_background;
+  button.disabled.foreground = colors.on_surface_variant;
   button.minimum_height = 32;
   button.padding = EdgeInsets::Symmetric(14, 5);
-  button.corner_radii = CornerRadii(theme.shapes.full);
+  button.normal.corner_radii = CornerRadii(theme.shapes.full);
   return button;
 }
 
@@ -192,7 +192,7 @@ View AnimatedPanel(View content, bool open, Point offset, std::function<void()> 
   return Stack {
     std::move(content),
   }.With(Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch),
-         Transition{AnimateTo(open && mounted.Get() ? 1.0F : 0.0F, timing)}.Opacity(0, 1).Offset(offset, {}),
+         ViewMotion{AnimateTo(open && mounted.Get() ? 1.0F : 0.0F, timing)}.Opacity(0, 1).Offset(offset, {}),
          FinishDismissal{!open}, Semantics{.hidden = !open})
    .On<Dismissed>(std::move(dismissed));
 }
@@ -1295,7 +1295,7 @@ View PickerContent(MediaLibraryPickerOptions options) {
   const auto back_label = state.submitting ? labels::picker_cancel_preparation
       : can_go_back ? labels::picker_back : labels::picker_close;
   auto back_button = IconButton(Icon(can_go_back ? PickerIcon::Back : PickerIcon::Close), back_label).OnClick(back);
-  bar_style.background = theme.colors.surface;
+  bar_style.surface.background = theme.colors.surface;
   bar_style.title_style.foreground = theme.colors.on_surface;
   bar_style.height = 56;
   bar_style.horizontal_padding = 8;

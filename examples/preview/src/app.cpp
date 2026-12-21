@@ -90,10 +90,10 @@ const char* PhaseLabel(MediaPlaybackPhase phase) {
 View SecondaryAction(View content) {
   const auto& colors = UseTheme().colors;
   auto style = UseEnvironment<ButtonStyle>();
-  style.background = colors.surface_container_highest;
-  style.label_style.foreground = colors.on_surface;
-  style.disabled_background = colors.surface_container;
-  style.disabled_label = colors.on_surface_variant;
+  style.normal.background = colors.surface_container_highest;
+  style.normal.foreground = colors.on_surface;
+  style.disabled.background = colors.surface_container;
+  style.disabled.foreground = colors.on_surface_variant;
   ThemeDefinition overrides;
   overrides.Set(style);
   return Theme(overrides, content);
@@ -108,17 +108,15 @@ View TransportButton(ImageVariant icon, std::string label, bool enabled, bool pr
     style.icon_size = 30.0F;
     style.minimum_interactive_size = 64.0F;
     style.state_layer_size = 64.0F;
-    style.corner_radius = 32.0F;
+    style.normal.corner_radii = CornerRadii(32.0F);
   }
-  style.foreground = primary ? colors.on_primary : colors.on_surface;
-  style.disabled_foreground = colors.on_surface_variant;
+  style.normal.background = primary ? colors.primary : Color::Transparent();
+  style.normal.foreground = primary ? colors.on_primary : colors.on_surface;
+  style.disabled.background = primary ? colors.surface_container_highest : Color::Transparent();
+  style.disabled.foreground = colors.on_surface_variant;
   ThemeDefinition overrides;
   overrides.Set(style);
-  return Theme(overrides, IconButton(icon, label).OnClick(action).With(
-      Enabled{enabled},
-      Background(primary ? (enabled ? colors.primary : colors.surface_container_highest) : Color::Transparent()),
-      CornerRadius(style.corner_radius)
-  ));
+  return Theme(overrides, IconButton(icon, label).OnClick(action).With(Enabled{enabled}));
 }
 
 [[huxerui::composable]]
@@ -713,12 +711,12 @@ View FramesPage() {
           try {
             const auto name = output_file->Name();
             const auto extension = name.substr(name.find_last_of('.') + 1);
-            const auto saved = co_await picker->SaveFileAsync(*output_file, {
+            const auto result = co_await picker->SaveFileAsync(*output_file, {
                 .suggested_name = "preview-copy." + extension,
                 .filter = {.name = audio ? "Audio" : "Movie", .extensions = {extension},
                            .content_types = {audio ? "audio/*" : "video/*"}}});
-            notice = audio ? (saved ? "Audio saved." : "Audio was not saved.")
-                           : (saved ? "Movie saved." : "Movie was not saved.");
+            notice = audio ? (result.saved ? "Audio saved." : "Audio was not saved.")
+                           : (result.saved ? "Movie saved." : "Movie was not saved.");
           } catch (const std::exception& error) {
             notice = error.what();
           }
@@ -780,42 +778,42 @@ View PreviewTheme() {
   const auto action_padding = EdgeInsets::Symmetric(16.0F, 10.0F);
 
   auto button = UseEnvironment<ButtonStyle>();
-  button.background = colors.primary;
-  button.label_style.foreground = colors.on_primary;
-  button.disabled_background = colors.surface_container_highest;
-  button.disabled_label = colors.on_surface_variant;
+  button.normal.background = colors.primary;
+  button.normal.foreground = colors.on_primary;
+  button.disabled.background = colors.surface_container_highest;
+  button.disabled.foreground = colors.on_surface_variant;
   button.minimum_height = action_height;
-  button.corner_radii = CornerRadii(action_radius);
+  button.normal.corner_radii = CornerRadii(action_radius);
   button.padding = action_padding;
 
   auto chip = UseEnvironment<ChipStyle>();
-  chip.background = colors.surface;
-  chip.label_style.foreground = colors.on_surface;
-  chip.selected_background = colors.primary;
-  chip.selected_label = colors.on_primary;
-  chip.disabled_background = colors.surface_container;
-  chip.disabled_selected_background = colors.surface_container_highest;
-  chip.disabled_label = colors.on_surface_variant;
-  chip.disabled_selected_label = colors.on_surface_variant;
+  chip.normal.background = colors.surface;
+  chip.normal.foreground = colors.on_surface;
+  chip.selected.background = colors.primary;
+  chip.selected.foreground = colors.on_primary;
+  chip.disabled.background = colors.surface_container;
+  chip.disabled_selected.background = colors.surface_container_highest;
+  chip.disabled.foreground = colors.on_surface_variant;
+  chip.disabled_selected.foreground = colors.on_surface_variant;
   auto outline = colors.on_surface_variant;
   outline.alpha = 0.3F;
-  chip.border = Border{outline, 1.0F};
-  chip.selected_border = Border{colors.primary, 1.0F};
-  chip.disabled_border = chip.border;
-  chip.disabled_selected_border = chip.border;
+  chip.normal.border = Border{outline, 1.0F};
+  chip.selected.border = Border{colors.primary, 1.0F};
+  chip.disabled.border = chip.normal.border;
+  chip.disabled_selected.border = chip.normal.border;
   chip.minimum_height = action_height;
-  chip.corner_radii = button.corner_radii;
+  chip.normal.corner_radii = button.normal.corner_radii;
   chip.padding = action_padding;
   chip.label_style.font = button.label_style.font;
   chip.icon_size = icon_size;
   chip.icon_spacing = 8.0F;
 
   auto icon_button = UseEnvironment<IconButtonStyle>();
-  icon_button.foreground = colors.on_surface;
-  icon_button.disabled_foreground = colors.on_surface_variant;
+  icon_button.normal.foreground = colors.on_surface;
+  icon_button.disabled.foreground = colors.on_surface_variant;
   icon_button.minimum_interactive_size = action_height;
   icon_button.state_layer_size = action_height;
-  icon_button.corner_radius = action_radius;
+  icon_button.normal.corner_radii = CornerRadii(action_radius);
   icon_button.icon_size = icon_size;
 
   ThemeDefinition overrides;
@@ -825,8 +823,10 @@ View PreviewTheme() {
 
 [[huxerui::composable]]
 View PreviewAppearance() {
-  return Theme(UseSystemThemeBrightness() == ThemeBrightness::Dark ? FlatDarkThemeDefinition() : FlatThemeDefinition(),
-               PreviewTheme());
+  return Theme(
+      UseSystemThemeBrightness() == ThemeBrightness::Dark ? HuxerDarkThemeDefinition() : HuxerThemeDefinition(),
+      PreviewTheme()
+  );
 }
 
 } // namespace
