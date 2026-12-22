@@ -6,6 +6,9 @@
 namespace huxerui::media {
 namespace {
 auto AudioBackend(const AudioDecoderConfig& config) {
+#ifdef MEDIA_HAS_ALAC
+  if (config.codec == CodecId::Alac) return detail::MakeAlacDecoderBackend;
+#endif
   if (config.codec == CodecId::Vorbis) return detail::MakeVorbisDecoderBackend;
 #ifdef MEDIA_HAS_OPUS
   if (config.codec == CodecId::Opus && config.initialization_data.size() > 18 && config.initialization_data[18] == std::byte{1})
@@ -23,6 +26,14 @@ AudioDecoderConfig PlatformAudioConfig(AudioDecoderConfig config) {
 }
 
 auto VideoBackend(const VideoDecoderConfig& config) {
+#ifdef MEDIA_HAS_VPX
+  if (detail::IsVpx(config.codec) && config.output_storage == VideoStorage::Cpu) {
+#ifdef __APPLE__
+    if (config.codec == CodecId::Vp8) return detail::MakeVpxDecoderBackend;
+#endif
+    if (config.acceleration != VideoAcceleration::PreferHardware) return detail::MakeVpxDecoderBackend;
+  }
+#endif
 #ifdef MEDIA_HAS_AOM
   if (config.codec == CodecId::Av1) return detail::MakeAv1DecoderBackend;
 #endif

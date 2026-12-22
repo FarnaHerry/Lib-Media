@@ -74,9 +74,11 @@ int main() {
     constexpr std::array pictures{CodecId::Hevc, CodecId::Vp8, CodecId::Vp9, CodecId::Av1, CodecId::ProRes};
     std::array<Reply<VideoDecoderCapabilities>, pictures.size()> decoders;
     std::array<Reply<VideoEncoderCapabilities>, pictures.size()> encoders;
-    Reply<AudioEncoderCapabilities> flac, mp3, opus;
+    Reply<AudioEncoderCapabilities> flac, mp3, opus, vorbis, alac;
     Reply<AudioDecoderCapabilities> imported;
     AudioDecoder::QueryCapabilities(CodecId::Ac3, [&](auto result) { imported.Receive(std::move(result)); });
+    AudioEncoder::QueryCapabilities(CodecId::Vorbis, [&](auto result) { vorbis.Receive(std::move(result)); });
+    AudioEncoder::QueryCapabilities(CodecId::Alac, [&](auto result) { alac.Receive(std::move(result)); });
     AudioEncoder::QueryCapabilities(CodecId::Opus, [&](auto result) { opus.Receive(std::move(result)); });
     AudioEncoder::QueryCapabilities(CodecId::Flac, [&](auto result) { flac.Receive(std::move(result)); });
     AudioEncoder::QueryCapabilities(CodecId::Mp3, [&](auto result) { mp3.Receive(std::move(result)); });
@@ -95,7 +97,7 @@ int main() {
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
     while (!audio_decoder.Ready() || !video_decoder.Ready() || !audio_encoder.Ready() || !video_encoder.Ready() ||
-        !flac.Ready() || !mp3.Ready() || !opus.Ready() || !imported.Ready() ||
+        !flac.Ready() || !mp3.Ready() || !opus.Ready() || !vorbis.Ready() || !alac.Ready() || !imported.Ready() ||
         !std::ranges::all_of(decoders, &Reply<VideoDecoderCapabilities>::Ready) ||
         !std::ranges::all_of(encoders, &Reply<VideoEncoderCapabilities>::Ready) ||
         !std::ranges::all_of(audio_queries, &Reply<AudioDecoderCapabilities>::Ready)) {
@@ -109,6 +111,12 @@ int main() {
     auto ad = audio_decoder.Take(); const auto ae = audio_encoder.Take();
     const auto vd = video_decoder.Take(); const auto ve = video_encoder.Take();
     Audio(ad); Audio(ae);
+    const auto xiph = vorbis.Take(), apple_lossless = alac.Take();
+    Audio(xiph);
+    Audio(apple_lossless);
+    Check(xiph.sample_formats.size() == 2 && xiph.channel_layouts.size() == 4 &&
+        apple_lossless.channel_layouts.size() == 3 && !apple_lossless.library_limits.bitrate,
+        "Incorrect Vorbis or ALAC candidates");
     const auto speech = opus.Take();
     Audio(speech);
     Check(speech.sample_rates.size() == 1 && speech.sample_rates.front().value == 48000 &&
@@ -125,12 +133,16 @@ int main() {
       Check(decoder.profiles.empty() && encoder.profiles.empty(), "Non-AVC query advertised H.264 profiles");
       Candidates(decoder.pixel_formats, decoder.availability);
       Candidates(encoder.pixel_formats, encoder.availability);
-      if (pictures[i] == CodecId::Vp9)
+      if (pictures[i] == CodecId::Vp9 || pictures[i] == CodecId::Vp8)
         Check(encoder.pixel_formats.size() == 2 && encoder.pixel_formats.front().value == VideoPixelFormat::I420 &&
-            encoder.pixel_formats.back().value == VideoPixelFormat::NV12, "Unexpected VP9 encoder layouts");
+            encoder.pixel_formats.back().value == VideoPixelFormat::NV12, "Unexpected VP8/VP9 encoder layouts");
+#ifdef MEDIA_TEST_VPX
+      if (pictures[i] == CodecId::Vp8 || pictures[i] == CodecId::Vp9)
+        Check(encoder.availability == CodecSupport::Supported && decoder.availability == CodecSupport::Supported,
+            "Missing libvpx codec");
+#elif defined(__APPLE__)
       if (pictures[i] == CodecId::Vp8)
-        Check(encoder.availability == CodecSupport::Unsupported, "VP8 encoder was advertised");
-#ifdef __APPLE__
+        Check(encoder.availability == CodecSupport::Unsupported, "VP8 encoder was advertised without libvpx");
       if (pictures[i] == CodecId::Vp8)
         Check(decoder.availability == CodecSupport::Unsupported, "VP8 availability contradicted the Apple decoder");
 #endif

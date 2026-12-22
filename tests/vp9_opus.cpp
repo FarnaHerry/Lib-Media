@@ -108,9 +108,9 @@ Stream Opus(unsigned samples, AudioChannelLayout layout, std::int64_t start = 0)
   return stream;
 }
 
-Stream Vp9(VideoPixelFormat layout) {
+Stream Video(CodecId codec, VideoPixelFormat layout) {
   VideoEncoderConfig config{.input = {320, 240, {0, 0, 320, 240}}, .frame_rate_numerator = 30000,
-      .frame_rate_denominator = 1001, .bitrate = 500000, .codec = CodecId::Vp9};
+      .frame_rate_denominator = 1001, .bitrate = 500000, .codec = codec};
   config.input.pixel_format = layout;
   const auto close = WatchCleanup(config);
   auto encoder = Take(VideoEncoder::Create(config));
@@ -127,12 +127,12 @@ Stream Vp9(VideoPixelFormat layout) {
     auto value = Take(encoder.TryRead());
     if (!value) return false;
     if (auto* format = std::get_if<VideoEncodeFormat>(&*value)) {
-      Check(format->codec == CodecId::Vp9 && format->initialization_data.empty(), "Unexpected VP9 configuration");
-      stream.track.descriptions.push_back({.codec = CodecId::Vp9, .coded_width = format->width, .coded_height = format->height});
+      Check(format->codec == codec && format->initialization_data.empty(), "Unexpected VP8/VP9 configuration");
+      stream.track.descriptions.push_back({.codec = codec, .coded_width = format->width, .coded_height = format->height});
     } else if (auto* packet = std::get_if<EncodedPacket>(&*value)) {
       const auto index = std::int64_t(stream.packets.size());
       Check(packet->pts == MediaTimestamp{index * 3003, 90000} && packet->pts.timescale == 90000 &&
-          packet->dts == packet->pts && packet->duration == frame.duration, "VP9 lost input timing");
+          packet->dts == packet->pts && packet->duration == frame.duration, "VP8/VP9 lost input timing");
       stream.packets.push_back({2, packet->data, packet->pts, packet->dts, packet->duration, packet->key_frame});
     } else return true;
     return false;
@@ -140,7 +140,7 @@ Stream Vp9(VideoPixelFormat layout) {
   for (unsigned i = 0; i < 6; ++i) {
     if (i == 3) {
       Wait([&] {
-        Check(!read(), "VP9 ended before the key frame request");
+        Check(!read(), "VP8/VP9 ended before the key frame request");
         return !stream.packets.empty();
       });
       Take(encoder.RequestKeyFrame());
@@ -152,10 +152,44 @@ Stream Vp9(VideoPixelFormat layout) {
   Take(encoder.Finish());
   Wait(read);
   Check(stream.packets.size() == 6 && stream.packets.front().sync_sample == true &&
-      std::ranges::count(stream.packets, true, &ContainerPacket::sync_sample) >= 2, "VP9 lost a picture or key frame request");
+      std::ranges::count(stream.packets, true, &ContainerPacket::sync_sample) >= 2, "VP8/VP9 lost a picture or key frame request");
   close(encoder);
   return stream;
 }
+
+#ifdef MEDIA_TEST_VPX
+void CheckVideo(const Stream& stream, VideoPixelFormat layout) {
+  VideoDecoderConfig config{.width = 320, .height = 240, .output = layout,
+      .codec = stream.track.descriptions.front().codec, .acceleration = VideoAcceleration::PreferSoftware};
+  const auto close = WatchCleanup(config);
+  auto decoder = Take(VideoDecoder::Create(config));
+  unsigned pictures = 0;
+  auto read = [&] {
+    auto value = Take(decoder.TryRead());
+    if (!value) return false;
+    if (const auto* frame = std::get_if<VideoFrame>(&*value)) {
+      const auto& packet = stream.packets.at(pictures);
+      Check(frame->Validate() && frame->format.pixel_format == layout && frame->pts == packet.pts &&
+          frame->pts.timescale == 90000 && frame->duration == packet.duration, "VP8/VP9 decoded timing or geometry changed");
+      const auto y = std::to_integer<int>(frame->planes.front().data.AsBytes().front());
+      Check(std::abs(y - int(32 + pictures * 24)) <= 6, "VP8/VP9 decoded the wrong picture");
+      ++pictures;
+    }
+    return std::holds_alternative<EndOfStream>(*value);
+  };
+  for (const auto& packet : stream.packets) {
+    EncodedPacket input{packet.data, *packet.pts, packet.dts, packet.duration, packet.sync_sample.value_or(false)};
+    Wait([&] {
+      Check(!read(), "VP8/VP9 ended before drain");
+      return Take(decoder.TrySubmit(input)) == SubmitStatus::Accepted;
+    });
+  }
+  Take(decoder.Finish());
+  Wait(read);
+  Check(pictures == stream.packets.size(), "VP8/VP9 decoder lost visible frames");
+  close(decoder);
+}
+#endif
 
 void RoundTrip(const fs::path& path, ContainerFormat format, const Stream& audio, const Stream* video = nullptr,
                MediaMuxerOptions options = {}) {
@@ -198,7 +232,7 @@ void RoundTrip(const fs::path& path, ContainerFormat format, const Stream& audio
     if (track) {
       const auto delta = packet->pts->Rescale(1000000)->ticks - expected.pts->Rescale(1000000)->ticks;
       Check(std::abs(delta) <= (options.ebml_timestamp_scale ? 1 : 50) && packet->sync_sample == expected.sync_sample,
-          "VP9 packet lost precision or random-access information");
+          "VP8/VP9 packet lost precision or random-access information");
     } else {
       const auto trim = packet->discard_padding ? packet->discard_padding->Rescale(48000)->ticks : 0;
       Check(packet->pts->Rescale(48000) == expected.pts && packet->duration && packet->duration->Rescale(48000) == expected.duration &&
@@ -206,7 +240,7 @@ void RoundTrip(const fs::path& path, ContainerFormat format, const Stream& audio
     }
   }
   Check(pos[0] == audio.packets.size() && (!video || pos[1] == video->packets.size()), "Container lost packets");
-  if (video) Check(Take(demux.Seek(actual[1].id, {190, 1000})).has_value(), "Missing VP9 seek anchor");
+  if (video) Check(Take(demux.Seek(actual[1].id, {190, 1000})).has_value(), "Missing VP8/VP9 seek anchor");
   Take(demux.Close());
 }
 }
@@ -223,12 +257,21 @@ int Run(int argc, char** argv) {
       if (count == 9503) {
         std::optional<Stream> video;
 #if defined(MEDIA_TEST_VPX) || (!defined(__APPLE__) && !defined(_WIN32))
-        video = Vp9(VideoPixelFormat::I420);
+        video = Video(CodecId::Vp9, VideoPixelFormat::I420);
 #endif
         RoundTrip(root / "export.webm", ContainerFormat::WebM, audio, video ? &*video : nullptr);
-        if (video) video = Vp9(VideoPixelFormat::NV12);
+        if (video) video = Video(CodecId::Vp9, VideoPixelFormat::NV12);
         RoundTrip(root / "export.mkv", ContainerFormat::Matroska, audio, video ? &*video : nullptr,
             {.ebml_timestamp_scale = std::chrono::microseconds(1)});
+        if (video) {
+          const auto vp8 = Video(CodecId::Vp8, VideoPixelFormat::NV12);
+          RoundTrip(root / "vp8.webm", ContainerFormat::WebM, audio, &vp8);
+          RoundTrip(root / "vp8.mkv", ContainerFormat::Matroska, audio, &vp8);
+#ifdef MEDIA_TEST_VPX
+          CheckVideo(vp8, VideoPixelFormat::I420);
+          CheckVideo(*video, VideoPixelFormat::NV12);
+#endif
+        }
       }
     }
     if (argc <= 1) fs::remove_all(root);

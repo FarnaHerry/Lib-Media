@@ -5,6 +5,12 @@
 namespace huxerui::media {
 namespace {
 auto AudioBackend(CodecId codec) {
+#ifdef MEDIA_HAS_VORBIS_ENCODER
+  if (codec == CodecId::Vorbis) return detail::MakeVorbisEncoderBackend;
+#endif
+#ifdef MEDIA_HAS_ALAC
+  if (codec == CodecId::Alac) return detail::MakeAlacEncoderBackend;
+#endif
 #ifdef MEDIA_HAS_OPUS
   if (codec == CodecId::Opus) return detail::MakeOpusEncoderBackend;
 #endif
@@ -94,7 +100,7 @@ void AudioEncoder::Close() noexcept { if (state_) state_->Close(); }
 namespace {
 auto VideoBackend(const VideoEncoderConfig& config) {
 #ifdef MEDIA_HAS_VPX
-  if (config.codec == CodecId::Vp9) return detail::MakeVp9EncoderBackend;
+  if (detail::IsVpx(config.codec)) return detail::MakeVpxEncoderBackend;
 #endif
 #ifdef MEDIA_HAS_AOM
   if (config.codec == CodecId::Av1) return detail::MakeAv1EncoderBackend;

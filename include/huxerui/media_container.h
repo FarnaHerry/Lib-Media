@@ -41,7 +41,7 @@ enum class ContainerFormat {
   Wave64,   ///< Sony Wave64 PCM with GUID chunk identifiers and 64-bit lengths.
 
   Aiff,     ///< AIFF with packed big-endian signed integer PCM.
-  Caf,      ///< Core Audio Format with packed LPCM or mono/stereo ALAC.
+  Caf,      ///< Core Audio Format with packed LPCM or mono, stereo, or 5.1 ALAC.
 
   Adts,     ///< AAC with an ADTS header on each access unit.
   Ogg,      ///< Opus mapping families 0 and 1, or Vorbis. Opus input can contain chained logical streams.
@@ -190,7 +190,7 @@ struct MediaSampleDescription {
   std::optional<std::uint32_t> channel_count;
   /// Speaker positions for decoded audio. Packed PCM uses ascending WAVE extensible bit order. A zero mask
   /// explicitly leaves the channels unassigned. Absence means the mapping did not supply a mask.
-  /// WAVE, RF64, Wave64, AIFF, CAF, MOV, native FLAC, Opus, and Vorbis can carry this information.
+  /// WAVE, RF64, Wave64, AIFF, CAF, MOV, ALAC, native FLAC, Opus, and Vorbis can carry this information.
   std::optional<std::uint32_t> speaker_mask;
   /// Coded luma width in pixels.
   std::optional<std::uint32_t> coded_width;

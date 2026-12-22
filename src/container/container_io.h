@@ -138,7 +138,14 @@ unsigned OpusPacketSamples(ByteView packet, ContainerErrorCode error);
 struct AlacConfig {
   std::uint32_t frame_length, sample_rate;
   unsigned channels, bits;
+
+  std::uint32_t SpeakerMask() const { return channels == 6 ? 0x3fu : channels == 2 ? 0x3u : 0x4u; }
 };
+
+inline constexpr std::uint32_t AlacLayout51 = (124u << 16) | 6;
+
+void AppendAlacLayout(Bytes& cookie);
+ByteView AlacCookie(ByteView cookie, ContainerErrorCode error);
 
 AlacConfig ParseAlac(ByteView config, ContainerErrorCode error);
 unsigned AlacPacketSamples(ByteView bytes, const AlacConfig& config, ContainerErrorCode error);

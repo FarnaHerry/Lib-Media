@@ -10,7 +10,7 @@ using AudioEncoderBackendOutput = std::variant<AudioEncodeFormat, EncodedPacket,
 
 // Backend calls stay on the session lane. Submit copies PCM before returning Accepted.
 // Input starts at sample zero. Platform packet timing remains relative to that origin.
-// At most one packet per submitted block plus kAudioEncoderExtraPackets may be produced.
+// Vorbis uses output credit per poll. Other codecs have one reservation per input block plus drain headroom.
 class AudioEncoderBackend {
 public:
   virtual ~AudioEncoderBackend() = default;
@@ -23,6 +23,12 @@ public:
 };
 using AudioEncoderFactory = std::function<std::unique_ptr<AudioEncoderBackend>()>;
 std::unique_ptr<AudioEncoderBackend> MakeAudioEncoderBackend();
+#ifdef MEDIA_HAS_VORBIS_ENCODER
+std::unique_ptr<AudioEncoderBackend> MakeVorbisEncoderBackend();
+#endif
+#ifdef MEDIA_HAS_ALAC
+std::unique_ptr<AudioEncoderBackend> MakeAlacEncoderBackend();
+#endif
 #ifdef MEDIA_HAS_OPUS
 std::unique_ptr<AudioEncoderBackend> MakeOpusEncoderBackend();
 #endif
@@ -56,7 +62,7 @@ public:
 using VideoEncoderFactory = std::function<std::unique_ptr<VideoEncoderBackend>()>;
 std::unique_ptr<VideoEncoderBackend> MakeVideoEncoderBackend();
 #ifdef MEDIA_HAS_VPX
-std::unique_ptr<VideoEncoderBackend> MakeVp9EncoderBackend();
+std::unique_ptr<VideoEncoderBackend> MakeVpxEncoderBackend();
 #endif
 #ifdef MEDIA_HAS_AOM
 std::unique_ptr<VideoEncoderBackend> MakeAv1EncoderBackend();

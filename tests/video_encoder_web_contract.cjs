@@ -35,10 +35,10 @@ async function ready(env, config = options) {
   assert.equal(env.api.ready(id), true); return id;
 }
 async function run() {
-  {
-    const env = environment(), id = await ready(env, {...options, vp9: true, profile: 100});
+  for (const vp8 of [true, false]) {
+    const env = environment(), id = await ready(env, {...options, vp8, vp9: !vp8, profile: 100});
     const encoder = env.encoders[0];
-    assert.equal(encoder.config.codec, 'vp09.00.21.08');
+    assert.equal(encoder.config.codec, vp8 ? 'vp8' : 'vp09.00.21.08');
     assert.equal(encoder.config.avc, undefined);
     env.api.submit(id, new Uint8Array(4), 33367, 33366);
     encoder.callbacks.output(chunk(33367), {decoderConfig: {codec: encoder.config.codec}});

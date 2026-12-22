@@ -211,6 +211,7 @@ void SampleDescription(Bytes& bytes, TrackKind kind, const MediaSampleDescriptio
       Zero(bytes, 4);
       Put(bytes, alac.sample_rate <= 65535 ? alac.sample_rate << 16 : 0);
       FullBox(bytes, "alac", 0, [&] { Append(bytes, track.initialization_data); });
+      if (alac.channels > 2) AppendAlacLayout(bytes);
     });
   } else if (kind == TrackKind::Audio) {
     PcmDescription(bytes, track);
@@ -816,6 +817,7 @@ void ValidateMp4(ContainerFormat format, std::span<const MediaTrack> tracks, con
       } else if (track.kind == TrackKind::Audio && format == ContainerFormat::Mp4 && description.codec == CodecId::Alac) {
         const auto alac = ParseAlac(description.initialization_data, WriteError);
         if (description.sample_rate != alac.sample_rate || description.channel_count != alac.channels ||
+            (description.speaker_mask && description.speaker_mask != alac.SpeakerMask()) ||
             Mp4Scale(track) % alac.sample_rate || description.framing != PacketFraming::CodecPacket ||
             (!description.sample_entry.empty() && description.sample_entry != "alac"))
           Fail(WriteError, "MP4 ALAC track metadata does not match ALACSpecificConfig");

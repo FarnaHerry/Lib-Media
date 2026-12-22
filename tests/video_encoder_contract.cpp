@@ -313,7 +313,7 @@ void Validation() {
   }
 }
 
-void Vp9Validation() {
+void VpxValidation() {
   auto config = Config();
   config.codec = CodecId::Vp9;
   config.max_b_frames = 1;
@@ -328,6 +328,17 @@ void Vp9Validation() {
   Check(!InspectVideoEncoderPacket(packet, format.Value()).Succeeded(), "VP9 accepted a truncated key frame");
   packet.data = Own({std::byte{0x84}});
   Check(!InspectVideoEncoderPacket(packet, format.Value()).Succeeded(), "VP9 encoder accepted invisible output");
+
+  config.codec = CodecId::Vp8;
+  const auto vp8 = ReadVideoEncodeFormat({}, config);
+  Check(vp8.Succeeded() && vp8->codec == CodecId::Vp8, "VP8 required AVC configuration");
+  packet.data = Own({std::byte{0x10}, {}, {}});
+  Check(!InspectVideoEncoderPacket(packet, vp8.Value()).Succeeded(), "VP8 accepted a truncated key frame");
+  packet.data = Own({std::byte{1}, {}, {}});
+  Check(!InspectVideoEncoderPacket(packet, vp8.Value()).Succeeded(), "VP8 accepted invisible output");
+  packet.data = Own({std::byte{0x11}, {}, {}});
+  const auto inter = InspectVideoEncoderPacket(packet, vp8.Value());
+  Check(inter.Succeeded() && !inter->key_frame, "VP8 inter frame changed into a sync sample");
 }
 
 void RateControl() {
@@ -385,7 +396,7 @@ void AvcLevels() {
 
 int main() {
   try {
-    Validation(); Vp9Validation(); RateControl(); AvcLevels(); ReorderingAndTiming(); RetentionAndReset(); StartupAndFailure(); WakeupClose();
+    Validation(); VpxValidation(); RateControl(); AvcLevels(); ReorderingAndTiming(); RetentionAndReset(); StartupAndFailure(); WakeupClose();
     std::cout << "H.264 queue, reorder identity, DTS, retained storage, reset, isolation, and cleanup contracts passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

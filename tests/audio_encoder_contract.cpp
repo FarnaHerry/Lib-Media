@@ -250,6 +250,21 @@ void Validation() {
   head[9] = std::byte{3};
   Check(!ReadAudioEncodeFormat(head, config).Succeeded(), "Opus accepted inconsistent channels");
   Check(!ReadAudioEncodeFormat({}, config).Succeeded(), "Opus invented a missing stream description");
+  config.input.channel_layout = AudioChannelLayout::Surround51Back;
+  head = DescribeOpus(config, 312).initialization_data;
+  Check(!ReadAudioEncodeFormat(head, config).Succeeded(), "Opus accepted family zero for six channels");
+  head[18] = std::byte{1};
+  for (auto value : {4, 2, 0, 4, 1, 2, 3, 5}) head.push_back(std::byte(value));
+  Check(ReadAudioEncodeFormat(head, config).Succeeded(), "Opus rejected the 5.1 mapping");
+  head.back() = std::byte{6};
+  Check(!ReadAudioEncodeFormat(head, config).Succeeded(), "Opus accepted an out-of-range channel");
+  config.input.channel_layout = AudioChannelLayout::Surround51Side;
+  for (const auto codec : {CodecId::Opus, CodecId::Vorbis, CodecId::Alac}) {
+    config.codec = codec;
+    Check(!ValidateAudioEncoderConfig(config).Succeeded(), "Encoder silently relabeled side speakers as back speakers");
+  }
+  config.input.channel_layout = AudioChannelLayout::Surround71;
+  Check(!ValidateAudioEncoderConfig(config).Succeeded(), "ALAC confused 7.1 with 7.1 wide");
 }
 
 #if defined(MEDIA_HAS_FLAC_ENCODER) || defined(MEDIA_HAS_MP3_ENCODER)

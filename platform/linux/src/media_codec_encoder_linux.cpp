@@ -206,9 +206,9 @@ public:
   CodecResult<void> Open(const VideoEncoderConfig& config) override {
     config_ = config; config_.wakeup = {}; config_.cleanup_completed = {};
     const bool hevc = config.codec == CodecId::Hevc;
-    const bool vp9 = config.codec == CodecId::Vp9;
+    const bool vpx = IsVpx(config.codec);
     const bool ten_bit = config.input.pixel_format == VideoPixelFormat::P010;
-    if ((!vp9 && config.bitrate_mode == VideoBitrateMode::Constant) || config.peak_bitrate)
+    if ((!vpx && config.bitrate_mode == VideoBitrateMode::Constant) || config.peak_bitrate)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "GStreamer video supports average bitrate control only"));
     if (config.frame_rate_numerator > INT32_MAX || config.frame_rate_denominator > INT32_MAX)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "GStreamer frame-rate components exceed signed integer range"));
@@ -221,12 +221,12 @@ public:
     pipeline_ = gst_pipeline_new(nullptr);
     source_ = gst_element_factory_make("appsrc", nullptr);
     sink_ = gst_element_factory_make("appsink", nullptr);
-    encoder_ = gst_element_factory_make(vp9 ? "vp9enc" : hevc ? "x265enc" : "x264enc", nullptr);
-    auto* parser = vp9 ? nullptr : gst_element_factory_make(hevc ? "h265parse" : "h264parse", nullptr);
-    auto* convert = hevc || vp9 ? gst_element_factory_make("videoconvert", nullptr) : nullptr;
+    encoder_ = gst_element_factory_make(config.codec == CodecId::Vp8 ? "vp8enc" : vpx ? "vp9enc" : hevc ? "x265enc" : "x264enc", nullptr);
+    auto* parser = vpx ? nullptr : gst_element_factory_make(hevc ? "h265parse" : "h264parse", nullptr);
+    auto* convert = hevc || vpx ? gst_element_factory_make("videoconvert", nullptr) : nullptr;
     auto* bitrate_property = encoder_ ? g_object_class_find_property(G_OBJECT_GET_CLASS(encoder_), "bitrate") : nullptr;
-    if (!pipeline_ || !source_ || !sink_ || !encoder_ || (!vp9 && (!parser || !G_IS_PARAM_SPEC_UINT(bitrate_property))) ||
-        ((hevc || vp9) && !convert)) {
+    if (!pipeline_ || !source_ || !sink_ || !encoder_ || (!vpx && (!parser || !G_IS_PARAM_SPEC_UINT(bitrate_property))) ||
+        ((hevc || vpx) && !convert)) {
       for (auto* element : {source_, sink_, encoder_, parser, convert}) if (element) gst_object_unref(element);
       source_ = sink_ = encoder_ = nullptr;
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Required GStreamer video elements or bitrate control are unavailable"));
@@ -240,7 +240,7 @@ public:
         "enable-last-sample", FALSE, "wait-on-eos", FALSE, nullptr);
     const auto bframes = VideoEncoderBFrames(config);
     guint actual_bframes = bframes;
-    if (vp9) {
+    if (vpx) {
       g_object_set(encoder_, "target-bitrate", gint(config.bitrate), "lag-in-frames", 0, "auto-alt-ref", FALSE,
           "deadline", gint64(config.realtime ? 1 : 1000000), "cpu-used", config.realtime ? 7 : 4,
           "keyframe-max-dist", gint(config.key_frame_interval), "dropframe-threshold", 0, nullptr);
@@ -257,7 +257,7 @@ public:
           "cabac", config.profile != H264Profile::Baseline, "dct8x8", config.profile == H264Profile::High, nullptr);
       g_object_get(encoder_, "bframes", &actual_bframes, nullptr);
     }
-    if (!vp9) {
+    if (!vpx) {
       const auto* range = G_PARAM_SPEC_UINT(bitrate_property);
       const auto kbps = std::clamp(guint((config.bitrate + 500u) / 1000u), range->minimum, range->maximum);
       g_object_set(encoder_, "bitrate", kbps, nullptr);
@@ -282,7 +282,8 @@ public:
       if (text) { gst_caps_set_simple(input, "colorimetry", G_TYPE_STRING, text, nullptr); g_free(text); }
     }
     const char* profile = hevc ? (ten_bit ? "main-10" : "main") : config.profile == H264Profile::Baseline ? "baseline" : config.profile == H264Profile::Main ? "main" : "high";
-    auto* output = vp9 ? gst_caps_new_simple("video/x-vp9", "profile", G_TYPE_STRING, "0", nullptr) :
+    auto* output = config.codec == CodecId::Vp8 ? gst_caps_new_empty_simple("video/x-vp8") :
+        vpx ? gst_caps_new_simple("video/x-vp9", "profile", G_TYPE_STRING, "0", nullptr) :
         gst_caps_new_simple(hevc ? "video/x-h265" : "video/x-h264", "stream-format", G_TYPE_STRING, hevc ? "hvc1" : "avc",
         "alignment", G_TYPE_STRING, "au", "profile", G_TYPE_STRING, profile, nullptr);
     gst_app_src_set_caps(GST_APP_SRC(source_), input); gst_app_sink_set_caps(GST_APP_SINK(sink_), output);
@@ -293,7 +294,7 @@ public:
       gst_bin_add(GST_BIN(pipeline_), convert);
       auto* raw = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, ten_bit ? "I420_10LE" : "I420", nullptr);
       linked = gst_element_link(source_, convert) && gst_element_link_filtered(convert, encoder_, raw) &&
-          (vp9 ? gst_element_link(encoder_, sink_) : gst_element_link_many(encoder_, parser, sink_, nullptr));
+          (vpx ? gst_element_link(encoder_, sink_) : gst_element_link_many(encoder_, parser, sink_, nullptr));
       gst_caps_unref(raw);
     } else {
       linked = gst_element_link_many(source_, encoder_, parser, sink_, nullptr);
@@ -369,9 +370,9 @@ public:
     const auto dts = GST_BUFFER_DTS_IS_VALID(buffer) ? time(GST_BUFFER_DTS(buffer)) : std::optional<MediaTimestamp>{};
     if (!pts || (GST_BUFFER_DTS_IS_VALID(buffer) && !dts))
       return R::Failure(Error(CodecErrorCode::InvalidData, "GStreamer video timestamps exceed the session range"));
-    const bool vp9 = config_.codec == CodecId::Vp9;
+    const bool vpx = IsVpx(config_.codec);
     Bytes init;
-    if (!vp9) {
+    if (!vpx) {
       auto* caps = gst_sample_get_caps(sample);
       const auto* structure = caps ? gst_caps_get_structure(caps, 0) : nullptr;
       const auto* value = structure ? gst_structure_get_value(structure, "codec_data") : nullptr;
@@ -398,8 +399,8 @@ public:
     if (!gst_buffer_map(buffer, &map, GST_MAP_READ))
       return R::Failure(Error(CodecErrorCode::PlatformFailure, "Cannot map GStreamer video output"));
     const std::span bytes{reinterpret_cast<const std::byte*>(map.data), map.size};
-    const auto length_size = vp9 ? 0 : (std::to_integer<unsigned>(init[config_.codec == CodecId::Hevc ? 21 : 4]) & 3) + 1;
-    auto normalized = vp9 ? CodecResult<Bytes>::Success(Bytes(bytes.begin(), bytes.end())) :
+    const auto length_size = vpx ? 0 : (std::to_integer<unsigned>(init[config_.codec == CodecId::Hevc ? 21 : 4]) & 3) + 1;
+    auto normalized = vpx ? CodecResult<Bytes>::Success(Bytes(bytes.begin(), bytes.end())) :
         NormalizeVideoEncoderPacket(bytes, length_size, config_.max_packet_bytes, config_.codec);
     gst_buffer_unmap(buffer, &map);
     if (!normalized.Succeeded()) return R::Failure(normalized.Error());

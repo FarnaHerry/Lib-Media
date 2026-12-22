@@ -129,7 +129,8 @@ struct AudioDecoderConfig {
   std::function<void(CodecResult<void>)> cleanup_completed;
   /// Coding of the configuration and access units. Use Aac, Alac, Opus, Flac, Mp3, or Vorbis.
   /// A fresh or reset Vorbis decoder consumes one packet to prime synthesis before producing PCM.
-  /// Mono and stereo ALAC decoding is available on macOS and iOS. Probe() checks the concrete configuration.
+  /// ALAC accepts mono, stereo, or Surround51Back on Apple platforms and with the optional software codec.
+  /// Probe() checks the concrete configuration.
   CodecId codec = CodecId::Aac;
 };
 
@@ -385,11 +386,11 @@ struct VideoEncoderCapabilities {
   CodecVideoLimits platform_limits;
 };
 
-/// @brief Fixed configuration for encoding video frames to H.264, HEVC, VP9, AV1, or ProRes.
+/// @brief Fixed configuration for encoding video frames to H.264, HEVC, VP8, VP9, AV1, or ProRes.
 ///
 /// Supply even dimensions in [2, 8192], a full visible rectangle, square pixels, no rotation, and SDR color facts.
 /// Every submitted frame must match input. CPU plane strides may differ. CPU H.264 and HEVC Main take I420 or NV12.
-/// CPU HEVC Main10 and AV1 Main 10 take P010. VP9 profile 0 and AV1 Main 8 take CPU NV12 or I420.
+/// CPU HEVC Main10 and AV1 Main 10 take P010. VP8, VP9 profile 0, and AV1 Main 8 take CPU NV12 or I420.
 /// On macOS, ProRes 422 takes CPU P210 and ProRes 4444 takes CPU Ayuv16. Both ProRes layouts use video-range YUV.
 /// Probe the concrete codec, storage, layout, dimensions, rate, and B-picture policy.
 /// @see VideoEncoder::Create(), VideoEncoder::Probe(), VideoEncodeFormat
@@ -400,16 +401,16 @@ struct VideoEncoderConfig {
   std::uint32_t frame_rate_numerator = 30;
   /// Positive denominator; 30000/1001 represents approximately 29.97 frames/second. The ratio cannot exceed 240 fps.
   std::uint32_t frame_rate_denominator = 1;
-  /// Target average bitrate for H.264, HEVC, VP9, and AV1, in bits per second in [1, INT32_MAX]. The encoder may adjust it.
+  /// Target average bitrate for H.264, HEVC, VP8, VP9, and AV1, in bits per second in [1, INT32_MAX]. The encoder may adjust it.
   std::uint32_t bitrate = 4'000'000;
   /// Requested H.264 profile. HEVC and AV1 derive the profile or depth from input.pixel_format.
   H264Profile profile = H264Profile::High;
-  /// H.264, HEVC, VP9, and AV1 target distance between random-access pictures, in [1, INT32_MAX]. Encoders may insert them earlier.
+  /// H.264, HEVC, VP8, VP9, and AV1 target distance between random-access pictures, in [1, INT32_MAX]. Encoders may insert them earlier.
   /// This is a rate-control request, not an exact frame boundary guarantee.
   std::uint32_t key_frame_interval = 60;
   /// Zero forbids B pictures; a positive value up to 16 bounds consecutive B pictures without requiring their use.
   /// An empty value permits platform selection within the bounded processing window. Baseline rejects positive values.
-  /// Platforms that cannot enforce a requested numeric bound return Unsupported. VP9, AV1, and ProRes
+  /// Platforms that cannot enforce a requested numeric bound return Unsupported. VP8, VP9, AV1, and ProRes
   /// accept zero or an empty value.
   std::optional<std::uint32_t> max_b_frames = 0;
   /// Hard bound in [1, INT32_MAX] on one output packet, after NAL normalization for H.264/HEVC. Defaults to 4 MiB.
@@ -439,7 +440,7 @@ struct VideoEncoderConfig {
   /// ProRes MOV sample entry. Use apco, apcs, apcn, or apch for 422, and ap4h or ap4x for 4444.
   /// An empty entry selects standard 422 (apcn). Leave empty for the other codecs.
   std::string prores_sample_entry;
-  /// Rate control for H.264, HEVC, VP9, or AV1. Unsupported explicit modes fail with Unsupported.
+  /// Rate control for H.264, HEVC, VP8, VP9, or AV1. Unsupported explicit modes fail with Unsupported.
   VideoBitrateMode bitrate_mode = VideoBitrateMode::Automatic;
   /// Optional peak rate in bits per second, at least bitrate and at most INT32_MAX.
   /// Applies to variable or automatic rate control over the encoder's rate-control window.
@@ -468,7 +469,7 @@ struct VideoEncodeFormat {
   VideoRectangle visible;
   /// AVCDecoderConfigurationRecord or HEVCDecoderConfigurationRecord of at most 64 KiB.
   /// AVC and HEVC use out-of-band parameter sets and four-byte NAL lengths. AV1 emits an AV1CodecConfigurationRecord.
-  /// VP9 and ProRes emit empty records.
+  /// VP8, VP9, and ProRes emit empty records.
   Bytes initialization_data;
   /// Codec used by the configuration record and following access units.
   CodecId codec = CodecId::H264;
@@ -479,27 +480,31 @@ struct VideoEncodeFormat {
   bool operator==(const VideoEncodeFormat&) const = default;
 };
 
-/// @brief Configuration for encoding interleaved PCM to AAC-LC, Opus, FLAC, or MP3 packets.
+/// @brief Configuration for encoding interleaved PCM to AAC-LC, ALAC, Opus, Vorbis, FLAC, or MP3 packets.
 ///
 /// Input retains its sample rate and channel layout. Output contains complete codec packets and a separate
 /// stream description. Probe the concrete configuration before creating a session.
 /// @see AudioEncoder::Create(), AudioEncoder::Probe(), AudioEncodeFormat
 struct AudioEncoderConfig {
   /// Required interleaved PCM format. AAC-LC uses S16 mono/stereo at 44100 or 48000 Hz.
-  /// Opus uses S16 mono/stereo at 48000 Hz and produces one 20 ms packet per 960 samples per channel.
+  /// ALAC encodes S16 mono, stereo, or Surround51Back at 8000 to 192000 Hz without resampling or padding.
+  /// Opus uses S16 at 48000 Hz and produces one 20 ms packet per 960 samples per channel. Platform Opus
+  /// encoders take mono or stereo. The optional libopus encoder also takes Surround51Back and Surround71.
+  /// Vorbis accepts S16 or F32 in those four layouts. Probe the sample rate and nominal bitrate together.
   /// MP3 uses S16 mono/stereo at 32000, 44100, or 48000 Hz. FLAC supports the defined speaker layouts
   /// from 8000 to 192000 Hz within the FLAC Streamable Subset. Rates above 65535 Hz must be multiples of 10 Hz.
   /// FLAC encodes S16 as 16-bit PCM or rounds finite F32 samples to signed 24-bit PCM with saturation at
   /// the endpoints. Every submitted frame must match this format.
   AudioFormat input;
-  /// Target bits per second for AAC-LC or Opus, or a supported MPEG-1 Layer III CBR bitrate for MP3.
+  /// Target bits per second for AAC-LC, Opus, or Vorbis, or a supported MPEG-1 Layer III CBR bitrate for MP3.
   /// Defaults to 128000. Opus accepts targets from 6000 to 510000 subject to platform support.
-  /// AAC and Opus encoders may negotiate a different bitrate. FLAC ignores this value.
+  /// AAC and Opus encoders may negotiate a different bitrate. FLAC and ALAC ignore this value.
   std::uint32_t bitrate = 128000;
   /// Bounds on copied PCM and compressed output. Input needs one slot and one sample frame of bytes.
   /// Output needs at least 16 slots and 1 MiB. Each pending packet reserves 64 KiB before platform work,
   /// including encoder delay and drain output; returned packets retain only their actual byte charge.
-  /// A separate PCM assembly buffer holds 960 samples per channel for Opus, 1024 for AAC-LC and FLAC, or 1152 for MP3.
+  /// A separate PCM assembly buffer holds 960 samples per channel for Opus, 1024 for AAC-LC, Vorbis, and FLAC,
+  /// 1152 for MP3, or 4096 for ALAC. Vorbis output packet lengths depend on adjacent analysis windows.
   /// Backend scratch is bounded separately.
   /// Defaults are 48 input slots, 256 KiB copied PCM, 48 output slots, and 3 MiB compressed output reservations.
   /// Held output shares the same pool across resets. See QueueLimits for retained-storage accounting.
@@ -516,7 +521,7 @@ struct AudioEncoderConfig {
   /// any encoding error. Platform work that cannot safely be retired leaves it pending.
   /// Retained encoded packets remain readable and do not delay completion. Return promptly without throwing.
   std::function<void(CodecResult<void>)> cleanup_completed;
-  /// Codec for the output access units. Defaults to AAC-LC. FLAC and MP3 require their optional encoder backends.
+  /// Codec for the output access units. Defaults to AAC-LC. Vorbis, FLAC, and MP3 require their optional encoder backends.
   CodecId codec = CodecId::Aac;
 };
 
@@ -530,8 +535,9 @@ struct AudioEncodeFormat {
   std::uint32_t sample_rate = 0;
   /// Encoded speaker layout, equal to the configured PCM layout.
   AudioChannelLayout channel_layout = AudioChannelLayout::Stereo;
-  /// Two-byte AudioSpecificConfig for AAC-LC, 19-byte OpusHead with the actual encoder pre-skip for Opus,
-  /// the 34-byte STREAMINFO payload for FLAC, or empty for MP3.
+  /// Two-byte AudioSpecificConfig for AAC-LC, 24-byte ALACSpecificConfig for ALAC, or the 34-byte
+  /// STREAMINFO payload for FLAC. OpusHead includes the encoder pre-skip and the multichannel mapping
+  /// for family one. Vorbis uses three Xiph-laced headers. MP3 leaves this empty.
   Bytes initialization_data;
   /// Codec of the initialization data and following packets.
   CodecId codec = CodecId::Aac;
@@ -874,7 +880,7 @@ public:
   static void QueryCapabilities(std::function<void(CodecResult<AudioEncoderCapabilities>)> completion);
 
   /// @brief Discovers candidates for a selected codec. Unknown entries require a concrete Probe().
-  /// @param codec Aac (default), Opus, Flac, or Mp3. Missing optional encoders report Unsupported.
+  /// @param codec Aac (default), Alac, Opus, Vorbis, Flac, or Mp3. Missing optional encoders report Unsupported.
   /// @param completion Asynchronous callback with the same lifetime and threading rules as QueryCapabilities().
   static void QueryCapabilities(CodecId codec, std::function<void(CodecResult<AudioEncoderCapabilities>)> completion);
 
@@ -910,6 +916,9 @@ public:
   /// timeline, including any platform preroll before input_start. DTS remains absent when the platform encoder does not
   /// report it. Opus packets carry 960 samples. The first PTS is input_start minus the OpusHead pre-skip,
   /// possibly negative. Subsequent PTS values advance by 960 on the 48 kHz sample clock.
+  /// The first Vorbis packet has zero duration and primes the decoder. Keep it before the first audible
+  /// packet at the same PTS. Subsequent durations count overlap samples before final trim.
+  /// ALAC packets carry up to 4096 samples, including the exact length of a short final block.
   /// AAC-LC packets carry 1024 samples. FLAC packets carry up to 1024, including an unpadded final
   /// block. MP3 packets carry 1152 samples and key_frame marks an independent bit-reservoir restart point.
   ///
@@ -925,7 +934,7 @@ public:
 
   /// @brief Seals input and starts an asynchronous drain of accepted PCM.
   ///
-  /// A partial final AAC or Opus block is padded with silence. For Opus, hold the last packet until the
+  /// A partial final AAC or Opus block is padded with silence. For Opus and Vorbis, hold the last packet until the
   /// summary arrives and store any trailing padding as ContainerPacket::discard_padding when muxing.
   /// MP3 reports the backend's delay and tail padding.
   /// The sample summary counts accepted PCM separately from coded samples. Read remaining packets, then one summary and one
@@ -961,7 +970,7 @@ private:
   std::shared_ptr<detail::AudioEncoderState> state_;
 };
 
-/// @brief Move-only asynchronous H.264, HEVC, VP9, AV1, and ProRes encoder with bounded queues and retained packet bytes.
+/// @brief Move-only asynchronous H.264, HEVC, VP8, VP9, AV1, and ProRes encoder with bounded queues and retained packet bytes.
 ///
 /// Submit pictures matching the configured storage and layout and drain access units through TryRead().
 /// The codec owns its session and any platform input surface, independently of a Runtime or UI window.
@@ -1005,7 +1014,7 @@ public:
   static void QueryCapabilities(std::function<void(CodecResult<VideoEncoderCapabilities>)> completion);
 
   /// @brief Discovers candidates for a selected codec. Unknown entries require a concrete Probe().
-  /// @param codec H264 (default), Hevc, Vp9, Av1, or ProRes. Video profiles describe H.264 only.
+  /// @param codec H264 (default), Hevc, Vp8, Vp9, Av1, or ProRes. Video profiles describe H.264 only.
   /// @param completion Asynchronous callback with the same lifetime and threading rules as QueryCapabilities().
   static void QueryCapabilities(CodecId codec, std::function<void(CodecResult<VideoEncoderCapabilities>)> completion);
 
@@ -1040,7 +1049,7 @@ public:
   ///
   /// Format precedes its dependent packets. H.264 and HEVC packets contain one picture with four-byte NAL lengths
   /// in decode order. Their PTS may move backward with B pictures and their DTS uses available platform timing.
-  /// VP9 packets contain one visible picture, ProRes packets one frame, and AV1 packets one temporal unit.
+  /// VP8 and VP9 packets contain one visible picture, ProRes packets one frame, and AV1 packets one temporal unit.
   /// These codecs have increasing PTS and matching DTS.
   /// The original input PTS and supplied duration are restored to the corresponding picture.
   ///

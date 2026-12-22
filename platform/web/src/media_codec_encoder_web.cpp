@@ -119,6 +119,7 @@ public:
     options.set("window", static_cast<unsigned>(VideoEncoderWindow(config)));
     options.set("profile", config.profile == H264Profile::Baseline ? 66 : config.profile == H264Profile::Main ? 77 : 100);
     options.set("maxB", config.max_b_frames ? val(*config.max_b_frames) : val::null());
+    options.set("vp8", config.codec == CodecId::Vp8);
     options.set("vp9", config.codec == CodecId::Vp9);
     options.set("hevc", config.codec == CodecId::Hevc);
     options.set("layout", platform ? "Opaque" : config.input.pixel_format == VideoPixelFormat::P010 ? "P010" :
@@ -184,8 +185,8 @@ public:
       return R::Success(std::nullopt);
     }
     if (value["kind"].as<std::string>() == "format") {
-      if (config_.codec == CodecId::Vp9)
-        return R::Success(VideoEncodeFormat{config_.input.width, config_.input.height, config_.input.visible, {}, CodecId::Vp9});
+      if (IsVpx(config_.codec))
+        return R::Success(VideoEncodeFormat{config_.input.width, config_.input.height, config_.input.visible, {}, config_.codec});
       const auto size = value["description"]["length"].as<unsigned>();
       if (!size || size > 65536) return R::Failure(Error(CodecErrorCode::ResourceExhausted, "Video configuration exceeds 64 KiB"));
       auto bytes = Copy(value["description"]);
@@ -200,7 +201,7 @@ public:
     if (!size || size > config_.max_packet_bytes)
       return R::Failure(Error(CodecErrorCode::ResourceExhausted, "WebCodecs access unit exceeds the packet bound"));
     auto bytes = Copy(value["data"]);
-    auto normalized = config_.codec == CodecId::Vp9 ? CodecResult<Bytes>::Success(std::move(bytes)) :
+    auto normalized = IsVpx(config_.codec) ? CodecResult<Bytes>::Success(std::move(bytes)) :
         NormalizeVideoEncoderPacket(bytes, length_size_, config_.max_packet_bytes, config_.codec);
     if (!normalized.Succeeded()) return R::Failure(normalized.Error());
     const auto pts = static_cast<std::int64_t>(value["pts"].as<double>());

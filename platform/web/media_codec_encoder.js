@@ -104,6 +104,7 @@
     if (state.active && !state.error) state.error = String(error && error.message || error);
   }
   function codec(options) {
+    if (options.vp8) return 'vp8';
     if (options.vp9) {
       const picture = options.width * options.height, edge = Math.max(options.width, options.height);
       const rate = picture * options.rateNumerator / options.rateDenominator;
@@ -181,8 +182,10 @@
         throw new Error('Video output exceeds reserved capacity or timestamp range');
       --state.pending;
       const config = metadata && metadata.decoderConfig;
-      if (state.options.vp9) {
-        if (config && !/^vp09\.00\.\d{2}\.08(?:\.|$)/i.test(config.codec))
+      if (state.options.vp8 || state.options.vp9) {
+        if (state.options.vp8 && config && config.codec !== 'vp8')
+          throw new Error('WebCodecs changed the VP8 codec');
+        if (state.options.vp9 && config && !/^vp09\.00\.\d{2}\.08(?:\.|$)/i.test(config.codec))
           throw new Error('WebCodecs changed the VP9 profile or bit depth');
         if (!state.description) {
           state.description = new Uint8Array();
@@ -231,20 +234,20 @@
       sessions.set(id, state);
       try {
         if (!root.VideoEncoder || !root.VideoFrame) throw new Error('WebCodecs VideoEncoder/VideoFrame is unavailable');
-        if (options.maxB !== null && (options.hevc || (!options.vp9 && options.profile !== 66) || options.maxB !== 0))
+        if (options.maxB !== null && (options.hevc || (!options.vp8 && !options.vp9 && options.profile !== 66) || options.maxB !== 0))
           throw new Error('WebCodecs cannot enforce the requested numeric B-picture bound');
         const config = {codec: codec(options), width: options.width, height: options.height,
           framerate: options.rateNumerator / options.rateDenominator, bitrate: options.bitrate,
           latencyMode: options.realtime ? 'realtime' : 'quality',
           ...(options.acceleration && {hardwareAcceleration: options.acceleration}),
-          ...(options.mode && {bitrateMode: options.mode}), ...(options.vp9 ? {} : options.hevc ? {hevc: {format: 'hevc'}} : {avc: {format: 'avc'}})};
+          ...(options.mode && {bitrateMode: options.mode}), ...(options.vp8 || options.vp9 ? {} : options.hevc ? {hevc: {format: 'hevc'}} : {avc: {format: 'avc'}})};
         root.VideoEncoder.isConfigSupported(config).then(support => {
           if (!state.active) return;
           if (!support.supported || support.config.codec.toLowerCase() !== config.codec.toLowerCase() ||
               support.config.width !== config.width || support.config.height !== config.height ||
               support.config.latencyMode !== config.latencyMode ||
               (options.mode && support.config.bitrateMode !== options.mode) ||
-              (!options.vp9 && (options.hevc ? (support.config.hevc?.format ?? 'hevc') !== 'hevc' : support.config.avc?.format !== 'avc')))
+              (!options.vp8 && !options.vp9 && (options.hevc ? (support.config.hevc?.format ?? 'hevc') !== 'hevc' : support.config.avc?.format !== 'avc')))
             throw new Error('WebCodecs does not support the requested video configuration');
           if (options.layout === 'P010') {
             const probe = new root.VideoFrame(new Uint8Array(12), {format: 'I420P10', codedWidth: 2, codedHeight: 2, timestamp: 0});

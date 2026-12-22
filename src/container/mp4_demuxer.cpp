@@ -960,8 +960,15 @@ private:
       Slice(entry.bytes, 0, 28);
       const auto full = Child(entry.bytes.subspan(28), "alac");
       if (Number<std::uint32_t>(full) != 0) Fail(Unsupported, "Unsupported ALAC configuration box version");
-      const auto config = full.subspan(4);
+      const auto config = AlacCookie(full.subspan(4), Invalid);
       const auto alac = ParseAlac(config, Invalid);
+      if (alac.channels > 2) {
+        const auto layout = Child(entry.bytes.subspan(28), "chan", false);
+        if (!layout.empty() && (layout.size() != 16 || Number<std::uint32_t>(layout) ||
+            Number<std::uint32_t>(layout, 4) != AlacLayout51))
+          Fail(Unsupported, "Unsupported 5.1 ALAC channel layout in MP4");
+        track.speaker_mask = alac.SpeakerMask();
+      }
       track.codec = CodecId::Alac;
       track.sample_rate = alac.sample_rate;
       track.channel_count = alac.channels;

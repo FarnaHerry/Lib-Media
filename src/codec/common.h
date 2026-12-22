@@ -8,6 +8,10 @@ inline bool ValidAcceleration(VideoAcceleration preference) {
          preference == VideoAcceleration::PreferSoftware;
 }
 
+inline bool IsVpx(CodecId codec) {
+  return codec == CodecId::Vp8 || codec == CodecId::Vp9;
+}
+
 struct AacConfig {
   std::uint32_t sample_rate;
   std::uint32_t channels;

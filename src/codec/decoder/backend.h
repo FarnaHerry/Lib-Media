@@ -25,6 +25,12 @@ public:
   virtual CodecResult<void> Close() = 0;
 };
 std::unique_ptr<DecoderBackend> MakeDecoderBackend();
+#ifdef MEDIA_HAS_ALAC
+std::unique_ptr<DecoderBackend> MakeAlacDecoderBackend();
+#endif
+#ifdef MEDIA_HAS_VPX
+std::unique_ptr<DecoderBackend> MakeVpxDecoderBackend();
+#endif
 #ifdef MEDIA_HAS_AOM
 std::unique_ptr<DecoderBackend> MakeAv1DecoderBackend();
 #endif

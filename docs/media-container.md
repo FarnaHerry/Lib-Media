@@ -20,7 +20,7 @@ Pass the description selected by a packet to the corresponding decoder for a sup
 | WebM | VP8, VP9, AV1, Opus mapping families 0 and 1, and Vorbis through eight channels | Sequential or random access | Sequential or random write |
 | RIFF WAVE, RF64, and Wave64 | Interleaved U8, S16LE, S24LE, S32LE, or F32LE PCM | Sequential or random access | Random write |
 | AIFF | Up to eight channels of packed interleaved S16BE, S24BE, or S32BE | Random access, or sequential when `COMM` precedes `SSND` | Random write |
-| CAF | Up to eight channels of packed interleaved S16, S24, S32, or F32 in either byte order, or mono/stereo ALAC | Sized random access | Random write |
+| CAF | Up to eight channels of packed interleaved S16, S24, S32, or F32 in either byte order, or ALAC in mono, stereo, or 5.1 back | Sized random access | Random write |
 | ADTS | One AAC raw data block per frame with its original header | Sequential or sized random access with seek | Sequential or random write for mono/stereo AAC-LC |
 | Ogg | Opus mapping families 0 and 1, including chained logical streams on input, or Vorbis through eight channels | Sequential or random access | Sequential or random write for one logical stream |
 | Native FLAC | Complete FLAC frames with STREAMINFO | Sequential or random access, with native seek table support | Random write for whole-frame packet copy |
@@ -45,10 +45,14 @@ their PTS and duration, then pass the encoder summary's priming and padding to `
 The audio-copy example also copies fragmented AAC to regular M4A. Native M4A copies place the index before
 the samples. On Web, the example writes the index after the samples to avoid relocating media data.
 
-ALAC uses `CodecId::Alac`, mono or stereo, and the 24-byte `ALACSpecificConfig` in `initialization_data`.
+ALAC uses `CodecId::Alac` and the 24-byte `ALACSpecificConfig` in `initialization_data`.
+Mono, stereo, and 5.1 back are supported. For 5.1, the reader exposes speaker mask `0x3f`.
+The writer records the center-first layout in the MP4 `chan` box or the CAF magic cookie.
+The 24-byte decoder configuration stays identical across both containers.
 Write each original packet with its actual duration, including a shorter final packet. The packet-copy path
-retains the lossless bitstream and sample clock. On macOS and iOS, the same packets and configuration can be passed
-to `AudioDecoder` for PCM preview and WAV export. [ALAC decoding](media-codec.md#prores-422-and-alac)
+retains the lossless bitstream and sample clock. Pass the same packets and configuration to `AudioDecoder`
+for PCM preview and WAV export on Apple platforms or with the optional software backend.
+[ALAC encoding and decoding](media-codec.md#prores-422-and-alac)
 
 `MediaDemuxer::AudioMetadata()` returns file-level tags and retained cover bytes. Supply them in
 `MediaMuxerOptions::audio_metadata` when copying. Regular and fast-start MP4 with a single AAC-LC or ALAC
@@ -426,14 +430,20 @@ The writer preserves decode order per track. WebM also requires nondecreasing st
 can require more Clusters because relative Block timestamps are signed 16-bit values. Output uses a single
 Segment and one packet per Block. `Finish()` writes video sync Cues or Cues for audio-only output.
 
-### Encoding VP9 and Opus
+### Encoding VP8, VP9, Opus, and Vorbis
 
-Use [VideoEncoder and AudioEncoder](media-codec.md#vp9-and-opus-encoding) to produce complete packets.
-For WebM or Matroska, create a VP9 sample description with the coded dimensions and no initialization data.
+Use [VideoEncoder and AudioEncoder](media-codec.md#vp8-vp9-and-opus-encoding) to produce complete packets.
+For WebM or Matroska, create a VP8 or VP9 sample description with the coded dimensions and no initialization data.
 Preserve packet PTS, duration and `key_frame` as `sync_sample`. Use a finer Segment tick when fractional video
-timing requires it. Ogg takes only the Opus track.
+timing requires it. Ogg accepts a single Opus or Vorbis audio track.
 
-For all three containers, copy the encoder's OpusHead, 48000 Hz sample rate, and channel count into the
+For [Vorbis](#vorbis), pass the Xiph-laced headers from the format event and keep the zero-duration
+primer. Write the actual overlap duration of every following packet. Hold the last packet for the
+summary and set `discard_padding` to the final trim in samples at the encoded rate. Subtract the
+input origin before writing a zero-based stream. The last Ogg granule and the final Matroska
+Block's discard padding describe the same audible end.
+
+For Opus in any of the three containers, copy the complete OpusHead, 48000 Hz sample rate, and channel count into the
 audio description. Leave `priming_samples` absent to use OpusHead, or set it to the same pre-skip.
 Preserve negative preroll. Ogg starts the audible stream at zero, so subtract any nonzero PCM input origin
 from the Opus PTS before writing. Keep the Opus packet duration at 960 samples. On the final packet set

@@ -1,4 +1,5 @@
 #include "codec/encoder/backend.h"
+#include "container/container_io.h"
 #include "format/platform_video_storage.h"
 #include "media_video_ios.h"
 
@@ -32,16 +33,39 @@ public:
     input.mFramesPerPacket = 1;
     output.mSampleRate = input.mSampleRate;
     const bool opus = config.codec == CodecId::Opus;
-    const auto codec = opus ? kAudioFormatOpus : kAudioFormatMPEG4AAC;
+    const bool alac = config.codec == CodecId::Alac;
+    const auto codec = alac ? kAudioFormatAppleLossless : opus ? kAudioFormatOpus : kAudioFormatMPEG4AAC;
     output.mFormatID = codec;
-    output.mFormatFlags = opus ? 0 : kMPEG4Object_AAC_LC;
+    output.mFormatFlags = alac ? UInt32(kAppleLosslessFormatFlag_16BitSourceData) : opus ? 0 : kMPEG4Object_AAC_LC;
     output.mChannelsPerFrame = input.mChannelsPerFrame;
     output.mFramesPerPacket = AudioEncoderBlockSamples(config.codec);
     auto status = AudioConverterNew(&input, &output, &converter_);
     if (status) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Cannot create AudioConverter", std::to_string(status)));
-    UInt32 bitrate = config.bitrate;
-    status = AudioConverterSetProperty(converter_, kAudioConverterEncodeBitRate, sizeof(bitrate), &bitrate);
-    if (status) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AudioConverter rejected bitrate", std::to_string(status)));
+    if (alac) {
+      if (input.mChannelsPerFrame == 6) {
+        const SInt32 wave_to_alac[]{2, 0, 1, 4, 5, 3};
+        status = AudioConverterSetProperty(converter_, kAudioConverterChannelMap, sizeof(wave_to_alac), wave_to_alac);
+        if (status) return CodecResult<void>::Failure(AudioConverterError(status, "Cannot map 5.1 ALAC input"));
+      }
+      UInt32 length = 0;
+      status = AudioConverterGetPropertyInfo(converter_, kAudioConverterCompressionMagicCookie, &length, nullptr);
+      if (status || length < 24 || length > 4096)
+        return CodecResult<void>::Failure(AudioConverterError(status, "Cannot obtain ALAC cookie size"));
+      Bytes cookie(length);
+      status = AudioConverterGetProperty(converter_, kAudioConverterCompressionMagicCookie, &length, cookie.data());
+      if (status || length > cookie.size()) return CodecResult<void>::Failure(AudioConverterError(status, "Cannot read ALAC cookie"));
+      cookie.resize(length);
+      try {
+        const auto bytes = AlacCookie(cookie, ContainerErrorCode::InvalidData);
+        alac_config_.assign(bytes.begin(), bytes.end());
+      } catch (const ContainerError& error) {
+        return CodecResult<void>::Failure(Error(CodecErrorCode::InvalidData, error.message));
+      }
+    } else {
+      UInt32 bitrate = config.bitrate;
+      status = AudioConverterSetProperty(converter_, kAudioConverterEncodeBitRate, sizeof(bitrate), &bitrate);
+      if (status) return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AudioConverter rejected bitrate", std::to_string(status)));
+    }
     UInt32 size = sizeof(output);
     status = AudioConverterGetProperty(converter_, kAudioConverterCurrentOutputStreamDescription, &size, &output);
     if (status || output.mFormatID != codec || output.mSampleRate != input.mSampleRate ||
@@ -53,7 +77,7 @@ public:
       return CodecResult<void>::Failure(Error(CodecErrorCode::ResourceExhausted, "AudioConverter scratch exceeds 64 KiB", std::to_string(status)));
     scratch_.resize(maximum);
     input_.reserve(4096); borrowed_.reserve(4096);
-    priming_ = ReadPriming();
+    priming_ = alac ? std::optional<std::uint64_t>{0} : ReadPriming();
     if (opus && (!priming_ || *priming_ >= output.mFramesPerPacket))
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "AudioConverter did not report a usable Opus delay"));
     return CodecResult<void>::Success();
@@ -62,6 +86,7 @@ public:
   CodecResult<SubmitStatus> Submit(std::span<const std::byte> pcm, std::uint32_t, std::int64_t) override {
     if (input_offset_ < input_.size()) return CodecResult<SubmitStatus>::Success(SubmitStatus::WouldBlock);
     input_.assign(pcm.begin(), pcm.end()); input_offset_ = 0;
+    if (config_.codec == CodecId::Alac) alac_samples_ += pcm.size() / (2 * config_.input.ChannelCount());
     return CodecResult<SubmitStatus>::Success(SubmitStatus::Accepted);
   }
 
@@ -70,8 +95,15 @@ public:
     if (eos_) return R::Success(std::nullopt);
     if (!described_) {
       described_ = true;
+      if (config_.codec == CodecId::Alac)
+        return R::Success(AudioEncodeFormat{config_.input.sample_rate, config_.input.channel_layout, alac_config_, CodecId::Alac});
       if (config_.codec == CodecId::Opus) return R::Success(DescribeOpus(config_, std::uint16_t(*priming_)));
       return R::Success(DescribeAac(config_));
+    }
+    // A second drain after a complete ALAC block can produce an empty partial packet.
+    if (config_.codec == CodecId::Alac && finished_ && encoded_samples_ == alac_samples_) {
+      eos_ = true;
+      return R::Success(AudioEncoderEnd{0, 0});
     }
     if (input_offset_ == input_.size() && !finished_) return R::Success(std::nullopt);
     AudioBufferList output{};
@@ -85,7 +117,8 @@ public:
       if (packets != 1 || description.mStartOffset < 0 || !description.mDataByteSize ||
           std::uint64_t(description.mStartOffset) > scratch_.size() ||
           description.mDataByteSize > scratch_.size() - std::size_t(description.mStartOffset) ||
-          (description.mVariableFramesInPacket && description.mVariableFramesInPacket != AudioEncoderBlockSamples(config_.codec)))
+          (config_.codec != CodecId::Alac && description.mVariableFramesInPacket &&
+              description.mVariableFramesInPacket != AudioEncoderBlockSamples(config_.codec)))
         return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter returned an invalid audio packet"));
       const auto first = scratch_.begin() + description.mStartOffset;
       const auto delay = priming_.value_or(0);
@@ -93,11 +126,23 @@ public:
         return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter timeline overflow"));
       EncodedPacket packet{Own(Bytes(first, first + description.mDataByteSize)),
           {std::int64_t(encoded_samples_) - std::int64_t(delay), config_.input.sample_rate}, std::nullopt, std::nullopt, true};
-      encoded_samples_ += AudioEncoderBlockSamples(config_.codec);
+      auto count = AudioEncoderBlockSamples(config_.codec);
+      if (config_.codec == CodecId::Alac) {
+        try {
+          count = AlacPacketSamples(packet.data.AsBytes(), ParseAlac(alac_config_, ContainerErrorCode::InvalidData),
+              ContainerErrorCode::InvalidData);
+        } catch (const ContainerError& error) {
+          return R::Failure(Error(CodecErrorCode::InvalidData, error.message));
+        }
+        if (count > alac_samples_ - encoded_samples_)
+          return R::Failure(Error(CodecErrorCode::InvalidData, "ALAC output exceeded the submitted PCM"));
+        packet.duration = MediaTimestamp{count, config_.input.sample_rate};
+      }
+      encoded_samples_ += count;
       return R::Success(std::move(packet));
     }
     if (finished_ && input_offset_ == input_.size() && status != NeedInput) {
-      const auto final_priming = ReadPriming();
+      const auto final_priming = config_.codec == CodecId::Alac ? priming_ : ReadPriming();
       if (priming_ && final_priming && priming_ != final_priming)
         return R::Failure(Error(CodecErrorCode::InvalidData, "AudioConverter changed priming during encoding"));
       eos_ = true;
@@ -148,9 +193,9 @@ private:
   }
   AudioEncoderConfig config_;
   AudioConverterRef converter_ = nullptr;
-  Bytes input_, borrowed_, scratch_;
+  Bytes input_, borrowed_, scratch_, alac_config_;
   std::size_t input_offset_ = 0;
-  std::uint64_t encoded_samples_ = 0;
+  std::uint64_t encoded_samples_ = 0, alac_samples_ = 0;
   std::optional<std::uint64_t> priming_;
   bool described_ = false, finished_ = false, eos_ = false;
 };

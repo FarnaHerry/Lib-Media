@@ -196,25 +196,25 @@ public:
     __system_property_get("ro.build.version.sdk", version);
     const auto api = std::strtol(version, nullptr, 10);
     const bool hevc = config.codec == CodecId::Hevc;
-    const bool vp9 = config.codec == CodecId::Vp9;
+    const bool vpx = IsVpx(config.codec);
     const bool surface_input = config.input_storage == VideoStorage::Platform;
     const bool ten_bit = config.input.pixel_format == VideoPixelFormat::P010;
     const bool baseline = config.codec == CodecId::H264 && config.profile == H264Profile::Baseline;
-    const auto* mime = vp9 ? "video/x-vnd.on2.vp9" : hevc ? "video/hevc" : "video/avc";
+    const auto* mime = config.codec == CodecId::Vp8 ? "video/x-vnd.on2.vp8" : vpx ? "video/x-vnd.on2.vp9" : hevc ? "video/hevc" : "video/avc";
     input_format_ = reinterpret_cast<AMediaFormat* (*)(AMediaCodec*)>(dlsym(RTLD_DEFAULT, "AMediaCodec_getInputFormat"));
     set_parameters_ = reinterpret_cast<media_status_t (*)(AMediaCodec*, const AMediaFormat*)>(dlsym(RTLD_DEFAULT, "AMediaCodec_setParameters"));
     if (api < 28 || !input_format_ || !set_parameters_)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Video encoding requires Android API 28 or later"));
     if (ten_bit && api < 33)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "P010 encoding requires Android API 33 or later"));
-    if (api < 29 && !baseline && !vp9 && config.max_b_frames)
+    if (api < 29 && !baseline && !vpx && config.max_b_frames)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "A numeric B-picture bound requires Android API 29 or later"));
     if (config.peak_bitrate)
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "MediaCodec has no portable peak bitrate control"));
-    const auto levels = vp9 ? std::vector<std::int32_t>{0} : AndroidVideoLevels(config);
+    const auto levels = vpx ? std::vector<std::int32_t>{0} : AndroidVideoLevels(config);
     if (levels.empty())
       return CodecResult<void>::Failure(Error(CodecErrorCode::Unsupported, "Video configuration exceeds codec level limits"));
-    const char* software = vp9 ? "c2.android.vp9.encoder" : hevc ? "c2.android.hevc.encoder" : "c2.android.avc.encoder";
+    const char* software = config.codec == CodecId::Vp8 ? "c2.android.vp8.encoder" : vpx ? "c2.android.vp9.encoder" : hevc ? "c2.android.hevc.encoder" : "c2.android.avc.encoder";
     const char* preferred = config.acceleration == VideoAcceleration::PreferSoftware ? software : nullptr;
     if (preferred) codec_ = AMediaCodec_createCodecByName(preferred);
     if (!codec_) {
@@ -240,11 +240,11 @@ public:
     if (config.realtime) AMediaFormat_setInt32(format, "priority", 0);
     AMediaFormat_setFloat(format, "frame-rate", float(config.frame_rate_numerator) / config.frame_rate_denominator);
     AMediaFormat_setFloat(format, "i-frame-interval", float(config.key_frame_interval) * config.frame_rate_denominator / config.frame_rate_numerator);
-    if (!vp9) AMediaFormat_setInt32(format, "profile", hevc ? (ten_bit ? 2 : 1) :
+    if (!vpx) AMediaFormat_setInt32(format, "profile", hevc ? (ten_bit ? 2 : 1) :
         baseline ? 1 : config.profile == H264Profile::Main ? 2 : 8);
     frame_bytes_ = std::size_t(row) * config.input.height * 3 / 2;
     if (!surface_input) AMediaFormat_setInt32(format, "max-input-size", static_cast<std::int32_t>(frame_bytes_));
-    if (!baseline && !vp9) {
+    if (!baseline && !vpx) {
       if (api >= 29) AMediaFormat_setInt32(format, "max-bframes", VideoEncoderBFrames(config));
       else AMediaFormat_setInt32(format, "latency", config.max_b_frames ? 1 : static_cast<std::int32_t>(VideoEncoderWindow(config) - 1));
     }
@@ -268,9 +268,9 @@ public:
       codec_ = AMediaCodec_createEncoderByType(mime);
       if (codec_) configured = Configure(format, levels);
     }
-    if (!configured.Succeeded() && configured.Error().code == CodecErrorCode::Unsupported && (baseline || hevc || vp9)) {
+    if (!configured.Succeeded() && configured.Error().code == CodecErrorCode::Unsupported && (baseline || hevc || vpx)) {
       // A vendor encoder can advertise byte-buffer input and still reject the configuration.
-      const char* candidates[]{software, vp9 ? "OMX.google.vp9.encoder" : hevc ? nullptr : "OMX.google.h264.encoder"};
+      const char* candidates[]{software, config.codec == CodecId::Vp8 ? "OMX.google.vp8.encoder" : vpx ? "OMX.google.vp9.encoder" : hevc ? nullptr : "OMX.google.h264.encoder"};
       for (const char* name : candidates) {
         if (!name) break;
         if (preferred && std::strcmp(preferred, name) == 0) continue;
@@ -378,7 +378,7 @@ public:
           const auto* first = reinterpret_cast<const std::byte*>(data);
           partial_.insert(partial_.end(), first, first + info.size);
           if (!(info.flags & AMEDIACODEC_BUFFER_FLAG_PARTIAL_FRAME)) {
-            auto normalized = config_.codec == CodecId::Vp9 ? CodecResult<Bytes>::Success(std::move(partial_)) :
+            auto normalized = IsVpx(config_.codec) ? CodecResult<Bytes>::Success(std::move(partial_)) :
                 NormalizeVideoEncoderPacket(partial_, 0, config_.max_packet_bytes, config_.codec);
             partial_.clear();
             if (!normalized.Succeeded()) result = R::Failure(normalized.Error());
@@ -489,7 +489,7 @@ private:
         (reorder_depth < 0 || std::uint32_t(reorder_depth) > *config_.max_b_frames))
       return R::Failure(Error(CodecErrorCode::Unsupported, "Android changed the requested video reorder depth",
           std::to_string(reorder_depth)));
-    if (config_.codec == CodecId::Vp9) return ReadVideoEncodeFormat({}, config_);
+    if (IsVpx(config_.codec)) return ReadVideoEncodeFormat({}, config_);
     Bytes description;
     for (const char* key : {"csd-0", "csd-1", "csd-2"}) {
       void* data = nullptr; std::size_t size = 0;

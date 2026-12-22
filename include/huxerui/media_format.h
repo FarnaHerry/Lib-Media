@@ -86,7 +86,7 @@ enum class AudioChannelLayout {
 ///
 /// Derive channel count and bytes per channel sample with ChannelCount() and BytesPerSample(). Set a positive
 /// sample_rate before using a default-constructed format in an AudioFrame, AudioDecoderConfig, or AudioEncoderConfig.
-/// AudioEncoderConfig requires interleaved packing and S16 samples, with F32 also available for FLAC.
+/// AudioEncoderConfig requires interleaved packing and S16 samples, with F32 also available for FLAC and Vorbis.
 struct AudioFormat {
   /// Positive sample rate in samples per second per channel. The default zero is unset.
   std::uint32_t sample_rate = 0;

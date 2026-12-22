@@ -1,6 +1,6 @@
 # Codec and decoded-playback design
 
-The shared media values, codec sessions including VP9 and Opus encoding, and six-platform PCM playback are
+The shared media values, codec sessions, and six-platform PCM playback are
 implemented. The [codec guide](media-codec.md) records platform validation and the encoder limitations. The
 [PCM acceptance section](#first-implementation-and-acceptance) records playback validation and the remaining work.
 
@@ -150,10 +150,14 @@ priming/padding metadata must survive adaptation where reported. Missing DTS or 
 unknown; it must not be fabricated from PTS. Initial encoder support may reject frame reordering if DTS cannot be
 reliably represented by the backend.
 
-VP9 encoding preserves a one-to-one mapping between accepted CPU pictures and visible packets. The shared
+VP8 and VP9 encoding preserves a one-to-one mapping between accepted CPU pictures and visible packets. The shared
 encoder restores the original rational PTS and duration after matching the backend timestamp. Opus uses a
 48 kHz sample counter with the actual pre-skip from OpusHead. The container stores initial delay and
-final packet trim separately. See [VP9 and Opus encoding](media-codec.md#vp9-and-opus-encoding).
+final packet trim separately. Vorbis reserves output capacity before polling analysis blocks, since
+packet durations depend on adjacent windows. Its primer and the first audible packet share a PTS.
+ALAC carries the sample count of a partial final block directly in the packet. See
+[VP8, VP9, and Opus encoding](media-codec.md#vp8-vp9-and-opus-encoding),
+[Vorbis](media-codec.md#vorbis), and [ALAC](media-codec.md#prores-422-and-alac).
 
 ## Storage and bounded memory
 

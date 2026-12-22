@@ -104,7 +104,7 @@ CodecResult<unsigned> AudioSampleLimit(const AudioDecoderConfig& config) {
   if (!output.sample_rate || !output.ChannelCount() || !output.BytesPerSample() ||
       (output.packing != AudioPacking::Planar && output.packing != AudioPacking::Interleaved))
     return R::Failure(Error(CodecErrorCode::InvalidArgument, "Invalid PCM output format"));
-  if (output.ChannelCount() > 2 && config.codec != CodecId::Flac && config.codec != CodecId::Vorbis && config.codec != CodecId::Opus)
+  if (output.ChannelCount() > 2 && config.codec != CodecId::Alac && config.codec != CodecId::Flac && config.codec != CodecId::Vorbis && config.codec != CodecId::Opus)
     return R::Failure(Error(CodecErrorCode::Unsupported, "This audio codec requires mono or stereo output"));
   const auto matches = [&](unsigned rate, unsigned channels, unsigned samples) {
     if (rate == output.sample_rate && channels == output.ChannelCount()) return R::Success(samples);
@@ -120,8 +120,10 @@ CodecResult<unsigned> AudioSampleLimit(const AudioDecoderConfig& config) {
       case CodecId::Ac3: case CodecId::Eac3: case CodecId::Dts:
         return R::Failure(Error(CodecErrorCode::Unsupported, "This imported audio codec has no Lib-Media decoder"));
       case CodecId::Alac: {
-#if defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IOS)
+#if defined(MEDIA_HAS_ALAC) || defined(__APPLE__)
         const auto info = ParseAlac(config.initialization_data, ContainerErrorCode::InvalidArgument);
+        if (output.SpeakerMask() != info.SpeakerMask())
+          return R::Failure(Error(CodecErrorCode::Unsupported, "PCM speaker layout differs from ALAC"));
         if (info.frame_length > UINT32_MAX / (output.BytesPerSample() * output.ChannelCount()))
           return R::Failure(Error(CodecErrorCode::Unsupported, "ALAC frames exceed the platform PCM buffer limit"));
         return matches(info.sample_rate, info.channels, info.frame_length);
@@ -436,7 +438,7 @@ CodecResult<std::size_t> ValidateConfig(const DecoderConfig& config) {
 #else
       return R::Failure(Error(CodecErrorCode::Unsupported, "ProRes decoding is unavailable on this platform"));
 #endif
-    } else if (video.codec == CodecId::Vp8 || video.codec == CodecId::Vp9) {
+    } else if (IsVpx(video.codec)) {
       if (!eight_bit)
         return R::Failure(Error(CodecErrorCode::Unsupported, "VP8 and VP9 profile 0 require eight-bit output"));
       if (video.codec == CodecId::Vp8 && !video.initialization_data.empty())
@@ -447,7 +449,7 @@ CodecResult<std::size_t> ValidateConfig(const DecoderConfig& config) {
         const auto level = Vp9Level(video.initialization_data);
         if (!level.Succeeded()) return R::Failure(level.Error());
       }
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(MEDIA_HAS_VPX)
       if (video.codec == CodecId::Vp8)
         return R::Failure(Error(CodecErrorCode::Unsupported, "VP8 decoding is unavailable on this platform"));
 #endif

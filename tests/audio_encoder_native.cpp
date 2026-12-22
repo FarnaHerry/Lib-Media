@@ -49,6 +49,7 @@ Encoded Encode(std::uint32_t rate, AudioChannelLayout layout, std::uint32_t tota
   config.input = {rate, sample_format, AudioPacking::Interleaved, layout};
   config.codec = codec;
   config.bitrate = bitrate;
+  if (codec == CodecId::Vorbis) config.limits.output_items = 16;
   auto cleaned = std::make_shared<std::atomic<bool>>(false);
   auto cleanup_ok = std::make_shared<std::atomic<bool>>(false);
   config.cleanup_completed = [cleaned, cleanup_ok](auto result) { *cleanup_ok = result.Succeeded(); *cleaned = true; };
@@ -59,6 +60,10 @@ Encoded Encode(std::uint32_t rate, AudioChannelLayout layout, std::uint32_t tota
   result.source.resize(std::size_t(total) * config.input.ChannelCount());
   for (std::uint32_t i = 0; i < total; ++i) for (unsigned c = 0; c < config.input.ChannelCount(); ++c) {
     const auto t = double(i) / rate;
+    if (c == 3 && (codec == CodecId::Opus || codec == CodecId::Vorbis)) {
+      result.source[i * config.input.ChannelCount() + c] = std::int16_t(11000 * std::sin(t * 2 * 3.141592653589793 * 57));
+      continue;
+    }
     result.source[i * config.input.ChannelCount() + c] = static_cast<std::int16_t>(
         11000 * std::sin(t * 2 * 3.141592653589793 * (379 + c * 173) + t * t * 631) +
         3500 * std::sin(t * 2 * 3.141592653589793 * (1723 + c * 311)));
@@ -86,9 +91,13 @@ Encoded Encode(std::uint32_t rate, AudioChannelLayout layout, std::uint32_t tota
         Check(!packet->data.AsBytes().empty() && packet->data.AsBytes().size() <= 65536 &&
               (codec == CodecId::Mp3 || packet->key_frame), "Invalid audio packet storage");
         Check(packet->pts.timescale == rate && packet->duration && packet->duration->timescale == rate &&
-              packet->duration->ticks > 0, "Audio packet timing");
+              packet->duration->ticks >= 0, "Audio packet timing");
         const auto length = packet->duration->ticks;
-        Check(codec == CodecId::Flac ? length <= 1024 : length == (codec == CodecId::Mp3 ? 1152 : 1024),
+        Check((length == 0) == (codec == CodecId::Vorbis && result.packets.empty()), "Unexpected audio primer");
+        if (codec == CodecId::Alac) Check(length <= 4096, "Oversized ALAC packet");
+        else if (codec == CodecId::Opus) Check(length == 960, "Unexpected Opus packet duration");
+        else if (codec != CodecId::Vorbis)
+          Check(codec == CodecId::Flac ? length <= 1024 : length == (codec == CodecId::Mp3 ? 1152 : 1024),
               "Unexpected audio packet duration");
         if (!result.packets.empty())
           Check(packet->pts.ticks == result.packets.back().pts.ticks + result.packets.back().duration->ticks, "Noncontiguous audio PTS");
@@ -205,7 +214,7 @@ void CheckSignal(const Encoded& encoded, const std::vector<std::int16_t>& decode
     const auto correlation = dot / std::sqrt(source_energy * decoded_energy);
     if (correlation > best) { best = correlation; best_delay = delay; }
   }
-  Check(best > 0.96, "AAC roundtrip signal correlation is too low: " + std::to_string(best));
+  Check(best > 0.96, "Audio roundtrip signal correlation is too low: " + std::to_string(best));
   std::cout << encoded.format.sample_rate << " Hz " << channels << " channels: packets=" << encoded.packets.size()
       << " correlation=" << best << " alignment(test only)=" << best_delay << '\n';
 }
@@ -213,6 +222,49 @@ void CheckSignal(const Encoded& encoded, const std::vector<std::int16_t>& decode
 template<class T, class E> T Take(Result<T, E> result) {
   if (!result.Succeeded()) throw std::runtime_error(result.Error().message);
   if constexpr (!std::is_void_v<T>) return std::move(result).Value();
+}
+
+void ReadAudioExport(const Encoded& encoded, const std::filesystem::path& path, ContainerFormat container) {
+  const auto& format = encoded.format;
+  const auto rate = format.sample_rate;
+  const AudioFormat pcm{rate, AudioSampleFormat::S16, AudioPacking::Interleaved, format.channel_layout};
+  MediaTrack track{.id = 1, .kind = TrackKind::Audio, .timescale = rate,
+      .descriptions = {{.codec = format.codec, .initialization_data = format.initialization_data,
+          .sample_rate = rate, .channel_count = pcm.ChannelCount(), .speaker_mask = pcm.SpeakerMask()}}};
+  if (encoded.summary.priming_samples.value_or(0)) track.priming_samples = encoded.summary.priming_samples;
+  File file(path.u8string());
+  auto mux = Take(MediaMuxer::Open(Take(file.OpenRandomAccess(FileAccessMode::ReadWrite, FileOpenMode::CreateNew)),
+      container, std::span(&track, 1)));
+  for (const auto& packet : encoded.packets) {
+    const MediaTimestamp time{packet.pts.ticks - rate, rate};
+    ContainerPacket item{1, packet.data, time, {}, packet.duration, true};
+    if (&packet == &encoded.packets.back() && encoded.summary.padding_samples.value_or(0))
+      item.discard_padding = MediaTimestamp{std::int64_t(*encoded.summary.padding_samples), rate};
+    Check(!Take(mux.TryWrite(item)), "Audio export stalled");
+  }
+  Take(mux.Finish());
+  auto demux = Take(MediaDemuxer::Open(Take(file.OpenRandomAccess())));
+  const auto& actual = demux.Tracks().front();
+  const auto& description = actual.descriptions.front();
+  Check(description.codec == format.codec && description.initialization_data == format.initialization_data &&
+      description.channel_count == pcm.ChannelCount() && (pcm.ChannelCount() <= 2 || description.speaker_mask == pcm.SpeakerMask()),
+      "Audio export lost codec configuration or layout");
+  std::size_t index = 0;
+  std::int64_t samples = 0;
+  while (auto item = Take(demux.Read())) {
+    if (const auto* packet = std::get_if<ContainerPacket>(&*item)) {
+      const auto& expected = encoded.packets.at(index++);
+      Check(std::ranges::equal(packet->data.AsBytes(), expected.data.AsBytes()) &&
+          packet->duration && packet->duration->Rescale(rate) == expected.duration &&
+          packet->pts && packet->pts->Rescale(rate)->ticks == expected.pts.ticks - rate, "Audio packet or timing changed");
+      samples += expected.duration->ticks - (packet->discard_padding ? packet->discard_padding->Rescale(rate)->ticks : 0);
+    }
+  }
+  Check(index == encoded.packets.size() && samples - actual.priming_samples.value_or(0) == encoded.summary.input_samples,
+      "Audio export changed the audible sample count");
+  Check(Take(demux.Seek(actual.id, {std::int64_t(encoded.summary.input_samples / 2), rate})).has_value(),
+      "Encoded audio lost its seek anchor");
+  Take(demux.Close());
 }
 
 void M4aReadback(Encoded& encoded) {
@@ -327,7 +379,93 @@ void Export(const Encoded& encoded, const std::filesystem::path& directory) {
   source.write(reinterpret_cast<const char*>(encoded.source.data()), encoded.source.size() * 2);
 }
 
+void CheckAdditionalCodecs(const std::optional<std::filesystem::path>& output) {
+#ifndef __EMSCRIPTEN__
+  const auto directory = output.value_or(std::filesystem::temp_directory_path() /
+      ("media-roundtrip-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())));
+  std::filesystem::create_directories(directory);
+#endif
+#if defined(__APPLE__) || defined(MEDIA_TEST_ALAC)
+  for (const auto count : {1u, 4095u, 4096u, 4097u, 12513u}) {
+    const auto layout = count == 1 ? AudioChannelLayout::Mono :
+        count == 12513 ? AudioChannelLayout::Surround51Back : AudioChannelLayout::Stereo;
+    const auto encoded = Encode(48000, layout, count, 0, CodecId::Alac);
+    Check(encoded.summary.priming_samples == 0 && encoded.summary.padding_samples == 0 &&
+        encoded.packets.back().duration == MediaTimestamp{(count - 1) % 4096 + 1, 48000}, "Incorrect ALAC short packet");
+    Check(Decode(encoded) == encoded.source, "ALAC changed samples or speaker order");
+#ifndef __EMSCRIPTEN__
+    if (count == 12513) {
+      ReadAudioExport(encoded, directory / "lossless.m4a", ContainerFormat::Mp4);
+      ReadAudioExport(encoded, directory / "lossless.caf", ContainerFormat::Caf);
+      if (output) {
+        std::ofstream file(directory / "lossless.s16", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(encoded.source.data()), encoded.source.size() * 2);
+      }
+    }
+#endif
+  }
+#endif
+#ifdef MEDIA_TEST_VORBIS_ENCODER
+  for (const auto count : {1u, 1024u, 48013u, 128257u}) {
+    const auto encoded = Encode(48000, AudioChannelLayout::Stereo, count, 128000, CodecId::Vorbis,
+        count == 48013 ? AudioSampleFormat::F32 : AudioSampleFormat::S16);
+    Check(encoded.summary.priming_samples == 0 && encoded.summary.padding_samples &&
+        *encoded.summary.padding_samples < encoded.packets.back().duration->ticks, "Incorrect Vorbis trim");
+    const auto decoded = Decode(encoded);
+    if (count > 8192) CheckSignal(encoded, decoded);
+#ifndef __EMSCRIPTEN__
+    if (count == 1) ReadAudioExport(encoded, directory / "one-sample.ogg", ContainerFormat::Ogg);
+    if (count == 48013) {
+      ReadAudioExport(encoded, directory / "vorbis.ogg", ContainerFormat::Ogg);
+      ReadAudioExport(encoded, directory / "vorbis.webm", ContainerFormat::WebM);
+      ReadAudioExport(encoded, directory / "vorbis.mka", ContainerFormat::Matroska);
+    }
+#endif
+  }
+#endif
+#if defined(MEDIA_TEST_OPUS) || defined(MEDIA_TEST_VORBIS_ENCODER)
+  const auto check_surround = [&](CodecId codec, AudioChannelLayout layout) {
+    const auto encoded = Encode(48000, layout, 48013, 384000, codec);
+    const unsigned channels = layout == AudioChannelLayout::Surround71 ? 8 : 6;
+    Check(encoded.summary.priming_samples && encoded.summary.padding_samples, "Missing multichannel trim");
+    if (codec == CodecId::Opus)
+      Check(encoded.format.initialization_data.size() == 21 + channels &&
+          encoded.format.initialization_data[18] == std::byte{1}, "Missing multichannel Opus configuration");
+    const auto pcm = Decode(encoded);
+    for (unsigned c = 0; c < channels; ++c) {
+      double xy = 0, xx = 0, yy = 0;
+      for (unsigned i = 2048; i < 46000; ++i) {
+        const double a = encoded.source[i * channels + c];
+        const double b = pcm[(i + *encoded.summary.priming_samples) * channels + c];
+        xy += a * b;
+        xx += a * a;
+        yy += b * b;
+      }
+      Check(xy > 0.85 * std::sqrt(xx * yy), "Multichannel audio lost speaker order or sample alignment");
+    }
+#ifndef __EMSCRIPTEN__
+    const auto name = (codec == CodecId::Opus ? "opus-" : "vorbis-") + std::to_string(channels);
+    ReadAudioExport(encoded, directory / (name + ".ogg"), ContainerFormat::Ogg);
+    ReadAudioExport(encoded, directory / (name + ".webm"), ContainerFormat::WebM);
+    ReadAudioExport(encoded, directory / (name + ".mka"), ContainerFormat::Matroska);
+#endif
+  };
+  for (auto layout : {AudioChannelLayout::Surround51Back, AudioChannelLayout::Surround71}) {
+#ifdef MEDIA_TEST_OPUS
+    check_surround(CodecId::Opus, layout);
+#endif
+#ifdef MEDIA_TEST_VORBIS_ENCODER
+    check_surround(CodecId::Vorbis, layout);
+#endif
+  }
+#endif
+#ifndef __EMSCRIPTEN__
+  if (!output) std::filesystem::remove_all(directory);
+#endif
+}
+
 void CheckCompressedAudio(std::optional<std::filesystem::path> output) {
+  CheckAdditionalCodecs(output);
   for (const auto codec : {CodecId::Flac, CodecId::Mp3}) {
     std::atomic<bool> done{false};
     std::optional<CodecError> error;

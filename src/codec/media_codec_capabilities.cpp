@@ -41,6 +41,14 @@ template<class T> auto VideoProbe(T value, VideoPixelFormat format, std::functio
   };
 }
 
+template<class T> void AlacLayouts(T& audio) {
+  audio.library_limits.channels = CodecUIntRange{1, 6, 1};
+  audio.channel_layouts.push_back({AudioChannelLayout::Surround51Back});
+#ifdef MEDIA_HAS_ALAC
+  audio.hardware_acceleration = CodecSupport::Unsupported;
+#endif
+}
+
 template<class T> void Surround(T& audio, bool side) {
   audio.library_limits.channels = CodecUIntRange{1, 8, 1};
   audio.channel_layouts.push_back({AudioChannelLayout::Surround51Back, CodecSupport::Supported});
@@ -96,8 +104,9 @@ void AudioDecoder::QueryCapabilities(CodecId codec, std::function<void(CodecResu
       config.initialization_data.assign(bytes.begin(), bytes.end());
       audio.sample_rates = {{44100}, {48000}, {96000}};
       audio.library_limits.sample_rate.reset();
-#ifndef __APPLE__
-      return Snapshot(CapabilityKind::AudioDecoder, std::move(audio), std::move(completion), "ALAC decoding requires Apple AudioToolbox");
+      AlacLayouts(audio);
+#if !defined(__APPLE__) && !defined(MEDIA_HAS_ALAC)
+      return Snapshot(CapabilityKind::AudioDecoder, std::move(audio), std::move(completion), "No ALAC decoder enabled");
 #endif
       break;
     }
@@ -132,12 +141,15 @@ void VideoDecoder::QueryCapabilities(CodecId codec, std::function<void(CodecResu
   auto video = std::get<VideoDecoderCapabilities>(detail::DefaultCapabilities(CapabilityKind::VideoDecoder));
   video.profiles.clear();
   VideoDecoderConfig config{.width = 320, .height = 240, .codec = codec};
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(MEDIA_HAS_VPX)
   if (codec == CodecId::Vp8)
     return Snapshot(CapabilityKind::VideoDecoder, std::move(video), std::move(completion), "VP8 decoding is unavailable on this platform");
 #endif
 #ifdef MEDIA_HAS_AOM
   if (codec == CodecId::Av1) video.hardware_acceleration = CodecSupport::Unsupported;
+#endif
+#if defined(__APPLE__) && defined(MEDIA_HAS_VPX)
+  if (codec == CodecId::Vp8) video.hardware_acceleration = CodecSupport::Unsupported;
 #endif
   if (codec == CodecId::Hevc || codec == CodecId::Av1 || codec == CodecId::ProRes)
     video.pixel_formats.push_back({VideoPixelFormat::P010});
@@ -175,8 +187,33 @@ void AudioEncoder::QueryCapabilities(std::function<void(CodecResult<AudioEncoder
 void AudioEncoder::QueryCapabilities(CodecId codec, std::function<void(CodecResult<AudioEncoderCapabilities>)> completion) {
   if (codec == CodecId::Aac) return QueryCapabilities(std::move(completion));
   auto audio = std::get<AudioEncoderCapabilities>(detail::DefaultCapabilities(CapabilityKind::AudioEncoder));
+  if (codec == CodecId::Vorbis || codec == CodecId::Alac) {
+    audio.sample_rates = {{8000}, {44100}, {48000}, {96000}, {192000}};
+    audio.library_limits.sample_rate = CodecUIntRange{8000, 192000, 1};
+    audio.library_limits.bitrate.reset();
+    if (codec == CodecId::Alac) {
+      AlacLayouts(audio);
+#if !defined(__APPLE__) && !defined(MEDIA_HAS_ALAC)
+      return Snapshot(CapabilityKind::AudioEncoder, std::move(audio), std::move(completion), "No ALAC encoder enabled");
+#endif
+    } else {
+      audio.hardware_acceleration = CodecSupport::Unsupported;
+      audio.sample_formats.push_back({AudioSampleFormat::F32});
+      audio.channel_layouts.push_back({AudioChannelLayout::Surround51Back});
+      audio.channel_layouts.push_back({AudioChannelLayout::Surround71});
+      audio.library_limits.channels = CodecUIntRange{1, 8, 1};
+#ifndef MEDIA_HAS_VORBIS_ENCODER
+      return Snapshot(CapabilityKind::AudioEncoder, std::move(audio), std::move(completion), "Vorbis encoding requires libvorbisenc");
+#endif
+    }
+    AudioEncoderConfig config{.input = {48000, AudioSampleFormat::S16}, .codec = codec};
+    return Probe(config, [audio = std::move(audio), completion = std::move(completion)](CodecResult<void> result) mutable {
+      if (completion) completion(detail::ApplyAudioProbe(std::move(audio), 48000, std::move(result)));
+    });
+  }
   if (codec == CodecId::Opus) {
 #ifdef MEDIA_HAS_OPUS
+    Surround(audio, false);
     audio.hardware_acceleration = CodecSupport::Unsupported;
 #endif
     audio.sample_rates = {{48000}};
@@ -229,12 +266,12 @@ void VideoEncoder::QueryCapabilities(CodecId codec, std::function<void(CodecResu
   auto video = std::get<VideoEncoderCapabilities>(detail::DefaultCapabilities(CapabilityKind::VideoEncoder));
   video.profiles.clear();
   VideoEncoderConfig config{.input = {320, 240, {0, 0, 320, 240}}, .codec = codec};
-  if (codec == CodecId::Vp9) {
+  if (detail::IsVpx(codec)) {
     config.bitrate = 500000;
 #ifdef MEDIA_HAS_VPX
     video.hardware_acceleration = CodecSupport::Unsupported;
 #elif defined(__APPLE__) || defined(_WIN32)
-    return Snapshot(CapabilityKind::VideoEncoder, std::move(video), std::move(completion), "VP9 encoding requires libvpx on this platform");
+    return Snapshot(CapabilityKind::VideoEncoder, std::move(video), std::move(completion), "VP8/VP9 encoding requires libvpx on this platform");
 #endif
   } else if (codec == CodecId::ProRes) {
     video.pixel_formats = {{VideoPixelFormat::P210}, {VideoPixelFormat::Ayuv16}};

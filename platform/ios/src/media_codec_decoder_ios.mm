@@ -75,6 +75,7 @@ public:
           input.mFormatFlags = LosslessSourceFlags(info.bits);
           input.mFramesPerPacket = info.frame_length;
           cookie = audio->initialization_data;
+          if (channels == 6) AppendAlacLayout(cookie);
           break;
         }
         case CodecId::Opus:
@@ -118,6 +119,11 @@ public:
         status = AudioConverterSetProperty(audio_, kAudioConverterDecompressionMagicCookie,
                                            static_cast<UInt32>(cookie.size()), cookie.data());
         if (status) return CodecResult<void>::Failure(AppleError(status, "Audio decoder cookie was rejected"));
+      }
+      if (audio->codec == CodecId::Alac && channels == 6) {
+        const SInt32 alac_to_wave[]{1, 2, 0, 5, 3, 4};
+        status = AudioConverterSetProperty(audio_, kAudioConverterChannelMap, sizeof(alac_to_wave), alac_to_wave);
+        if (status) return CodecResult<void>::Failure(AppleError(status, "Cannot map 5.1 ALAC output"));
       }
       if (audio->codec == CodecId::Opus) {
         // OpusHead trim belongs to the container timeline. Decode the complete packet here.
@@ -321,7 +327,7 @@ private:
     const auto format = config.output;
     const auto count = format.packing == AudioPacking::Planar ? format.ChannelCount() : 1;
     const auto stride = format.BytesPerSample() * format.ChannelCount() / count;
-    struct Buffers { UInt32 count; AudioBuffer planes[2]; } buffers{};
+    struct Buffers { UInt32 count; AudioBuffer planes[6]; } buffers{};
     buffers.count = count;
     const auto expected = audio_times_.empty() ? audio_sample_limit_ : audio_times_.front().second;
     UInt32 samples = expected;

@@ -73,6 +73,33 @@ unsigned OpusPacketSamples(ByteView packet, ContainerErrorCode error) {
   return frames * length;
 }
 
+void AppendAlacLayout(Bytes& cookie) {
+  Put(cookie, 24u);
+  Put(cookie, Tag("chan"));
+  Put(cookie, 0u);
+  Put(cookie, AlacLayout51);
+  Put(cookie, 0u);
+  Put(cookie, 0u);
+}
+
+ByteView AlacCookie(ByteView cookie, ContainerErrorCode error) {
+  if (cookie.size() == 24) return cookie;
+  if (cookie.size() == 48 && Number<std::uint32_t>(cookie, 24) == 24 &&
+      Number<std::uint32_t>(cookie, 28) == Tag("chan") && !Number<std::uint32_t>(cookie, 32)) {
+    const auto channels = Number<std::uint8_t>(cookie, 9);
+    const auto layout = channels == 6 ? AlacLayout51 : channels == 1 ? (100u << 16) | 1 : (101u << 16) | 2;
+    if (Number<std::uint32_t>(cookie, 36) != layout)
+      Fail(ContainerErrorCode::Unsupported, "Unsupported ALAC channel layout in cookie");
+    return cookie.first(24);
+  }
+  if (cookie.size() == 48 && Number<std::uint32_t>(cookie) == 12 &&
+      Number<std::uint32_t>(cookie, 4) == Tag("frma") && Number<std::uint32_t>(cookie, 8) == Tag("alac") &&
+      Number<std::uint32_t>(cookie, 12) == 36 && Number<std::uint32_t>(cookie, 16) == Tag("alac") &&
+      !Number<std::uint32_t>(cookie, 20))
+    return cookie.last(24);
+  Fail(error, "Invalid ALAC cookie");
+}
+
 AlacConfig ParseAlac(ByteView config, ContainerErrorCode error) {
   if (config.size() != 24 || Number<std::uint8_t>(config, 4) != 0)
     Fail(error, "Invalid ALACSpecificConfig");
@@ -80,8 +107,8 @@ AlacConfig ParseAlac(ByteView config, ContainerErrorCode error) {
   const auto channels = Number<std::uint8_t>(config, 9), bits = Number<std::uint8_t>(config, 5);
   if (!frames || !rate || (bits != 16 && bits != 20 && bits != 24 && bits != 32))
     Fail(error, "Invalid ALAC sample geometry");
-  if (channels != 1 && channels != 2)
-    Fail(ContainerErrorCode::Unsupported, "ALAC requires mono or stereo audio");
+  if (channels != 1 && channels != 2 && channels != 6)
+    Fail(ContainerErrorCode::Unsupported, "ALAC requires mono, stereo or 5.1 back audio");
   return {frames, rate, channels, bits};
 }
 
@@ -140,15 +167,15 @@ unsigned AlacPacketSamples(ByteView bytes, const AlacConfig& config, ContainerEr
     bits.Skip(length * 8);
     element = bits.Read(3);
   }
-  if (element != config.channels - 1)
-    Fail(error, "Invalid mono or stereo ALAC packet header");
+  if (element != (config.channels == 2 ? 1u : 0u))
+    Fail(error, "Invalid ALAC packet header");
   bits.Skip(4); // Element instance tag.
   const auto reserved = bits.Read(12);
   const bool partial = bits.Read(1) != 0;
   const auto shifted = bits.Read(2);
   bits.Skip(1); // Uncompressed flag.
   if (reserved || shifted == 3)
-    Fail(error, "Invalid mono or stereo ALAC packet header");
+    Fail(error, "Invalid ALAC packet header");
   const auto samples = partial ? bits.Read(32) : config.frame_length;
   if (!samples || samples > config.frame_length)
     Fail(error, "ALAC packet exceeds the configured frame length");

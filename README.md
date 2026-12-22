@@ -116,8 +116,9 @@ access, check container and codec support separately.
   multichannel AAC, AC-3, E-AC-3, and DTS Core.
 - **Decoding.** Video codecs include H.264, HEVC, VP8, VP9, AV1, and ProRes. Audio codecs include AAC-LC,
   ALAC, Opus, Vorbis, FLAC, and MP3. [Availability varies by platform](docs/media-codec.md#decoder-platform-status).
-- **Encoding.** Encode video as H.264, HEVC, VP9, AV1, or ProRes and audio as AAC-LC, Opus, FLAC, or MP3.
-  Export [VP9 and Opus](docs/media-codec.md#vp9-and-opus-encoding) together in WebM or MKV, or write Opus to Ogg.
+- **Encoding.** Encode video as H.264, HEVC, VP8, VP9, AV1, or ProRes and audio as AAC-LC, ALAC, Opus, Vorbis, FLAC, or MP3.
+  Export [VP8 or VP9 with Opus or Vorbis](docs/media-container.md#encoding-vp8-vp9-opus-and-vorbis) in WebM or MKV,
+  write Opus or Vorbis to Ogg, or save lossless ALAC to M4A or CAF.
   See [video encoder limits](docs/media-codec.md#video-encoder-platform-limits) and [optional codecs](#optional-codecs).
 - **AVC and HEVC.** MP4 and MOV support the [sample entries](docs/media-container.md#sample-descriptions)
   `avc1`/`avc3` and `hvc1`/`hev1`. Use `avc3` or `hev1` when samples carry parameter sets.
@@ -145,8 +146,10 @@ headers and libraries for the target architecture.
 | Option | Dependency | Feature |
 | --- | --- | --- |
 | `HUXERUI_MEDIA_ENABLE_AOM` | libaom | [CPU AV1 encoding and decoding](docs/media-codec.md#av1) on macOS, Windows, and Linux |
-| `HUXERUI_MEDIA_ENABLE_VPX` | libvpx | [CPU VP9 encoding](docs/media-codec.md#vp9-and-opus-encoding), required for VP9 encoding on macOS, iOS, and Windows |
-| `HUXERUI_MEDIA_ENABLE_OPUS` | libopus | [Opus encoding](docs/media-codec.md#vp9-and-opus-encoding), required on Windows, and [multichannel Opus decoding](docs/media-codec.md#opus-flac-and-mp3) |
+| `HUXERUI_MEDIA_ENABLE_VPX` | libvpx | [CPU VP8 and VP9 encoding and decoding](docs/media-codec.md#vp8-and-vp9). Required for VP8 decoding on Apple platforms and for both encoders on Apple platforms and Windows |
+| `HUXERUI_MEDIA_ENABLE_OPUS` | libopus | [Opus encoding](docs/media-codec.md#vp8-vp9-and-opus-encoding) and 5.1/7.1 Opus encoding and decoding. Required for Opus encoding on Windows |
+| `HUXERUI_MEDIA_ENABLE_VORBIS_ENCODER` | libvorbisenc, libvorbis, libogg | [Vorbis encoding](docs/media-codec.md#vorbis) and decoding using one set of external Xiph libraries |
+| `HUXERUI_MEDIA_ENABLE_ALAC` | libavcodec, libavutil | [Software ALAC encoding and decoding](docs/media-codec.md#prores-422-and-alac). macOS and iOS use AudioConverter by default |
 | `HUXERUI_MEDIA_ENABLE_FLAC_ENCODER` | libFLAC | [FLAC encoding](docs/media-codec.md#flac-and-mp3-encoding) |
 | `HUXERUI_MEDIA_ENABLE_MP3_ENCODER` | libmp3lame | [MP3 encoding](docs/media-codec.md#flac-and-mp3-encoding) |
 

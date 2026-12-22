@@ -293,7 +293,7 @@ void AudioEncoderState::Run(bool capacity) {
     if (!terminal && (phase_ == Phase::Running || phase_ == Phase::Draining) && !eos_queued_ &&
         ((!waiting_credit_ && (!input_.empty() || assembly_samples_ == block_samples_)) ||
             ((config_.codec == CodecId::Aac || config_.codec == CodecId::Opus) && submitted_samples_ > encoded_samples_ && !waiting_credit_) ||
-            (phase_ == Phase::Draining && (!waiting_credit_ || finish_sent_)))) ScheduleLocked(2);
+            (phase_ == Phase::Draining && !waiting_credit_))) ScheduleLocked(2);
   }
   if (terminal) Cleanup();
 }
@@ -364,8 +364,10 @@ void AudioEncoderState::Publish(AudioEncoderBackendOutput value, std::uint64_t g
     auto fits = [anchor](std::int64_t ticks) {
       return (anchor <= 0 || ticks <= INT64_MAX - anchor) && (anchor >= 0 || ticks >= INT64_MIN - anchor);
     };
+    const bool vorbis = config_.codec == CodecId::Vorbis;
+    const bool primer = vorbis && !next_packet_pts_;
     if (!format_ || !input_start_ || !size || size > kAudioEncoderPacketBytes || reservations_.empty() || !pts || !length ||
-        length->ticks <= 0 || length->ticks > block_samples_ ||
+        (primer ? length->ticks != 0 : length->ticks <= 0) || length->ticks > (vorbis ? 4096u : block_samples_) ||
         (packet->dts && !dts) || !fits(pts->ticks) || (dts && !fits(dts->ticks)) ||
         (next_packet_pts_ && pts->ticks != *next_packet_pts_) || pts->ticks > INT64_MAX - length->ticks ||
         encoded_samples_ > UINT64_MAX - std::uint64_t(length->ticks))
@@ -388,10 +390,19 @@ void AudioEncoderState::Publish(AudioEncoderBackendOutput value, std::uint64_t g
 }
 
 void AudioEncoderState::Process(std::uint64_t generation) {
+  const bool variable = config_.codec == CodecId::Vorbis;
   for (unsigned step = 0; step < 32; ++step) {
     {
       std::lock_guard lock(mutex_);
       if (generation != generation_ || (phase_ != Phase::Running && phase_ != Phase::Draining) || eos_queued_) return;
+      // Vorbis analysis can produce several packets from one block, or none at all.
+      if (variable && submitted_samples_ && reservations_.empty()) {
+        auto credit = Reserve(output_budget_, kAudioEncoderPacketBytes, config_.limits.output_items, config_.limits.output_bytes);
+        waiting_credit_ = !credit;
+        if (!credit) return;
+        credit->notify = true;
+        reservations_.push_back(std::move(credit));
+      }
     }
     auto polled = backend_->Poll();
     if (!polled.Succeeded()) { Fail(polled.Error(), generation); return; }
@@ -417,7 +428,10 @@ void AudioEncoderState::Process(std::uint64_t generation) {
         assembly_samples_ = block_samples_;
       }
       waiting_credit_ = false;
-      if (assembly_samples_ == block_samples_ || (tail && assembly_samples_)) {
+      const bool ready = assembly_samples_ == block_samples_ || (tail && assembly_samples_);
+      if (ready && variable) {
+        submit = true;
+      } else if (ready) {
         if (!extra_reserved_) {
           while (reservations_.size() < kAudioEncoderExtraPackets) {
             auto extra = Reserve(output_budget_, kAudioEncoderPacketBytes, config_.limits.output_items, config_.limits.output_bytes);
@@ -442,7 +456,10 @@ void AudioEncoderState::Process(std::uint64_t generation) {
       if (!result.Succeeded()) { Fail(result.Error(), generation); return; }
       std::lock_guard lock(mutex_);
       if (generation != generation_) return;
-      if (result.Value() == SubmitStatus::WouldBlock) { reservations_.pop_back(); return; }
+      if (result.Value() == SubmitStatus::WouldBlock) {
+        if (!variable) reservations_.pop_back();
+        return;
+      }
       submitted_samples_ += assembly_samples_;
       assembly_samples_ = 0;
     } else if (finish) {
@@ -743,7 +760,7 @@ void VideoEncoderState::Publish(VideoEncoderBackendOutput value, std::uint64_t g
     auto size = packet->data.AsBytes().size();
     const auto pts = packet->pts.Rescale(1000000);
     auto dts = packet->dts ? packet->dts->Rescale(1000000) : std::optional<MediaTimestamp>{};
-    const bool no_reorder = config_.codec == CodecId::ProRes || config_.codec == CodecId::Vp9;
+    const bool no_reorder = config_.codec == CodecId::ProRes || IsVpx(config_.codec);
     if (size > config_.max_packet_bytes)
       throw SessionFailure{Error(CodecErrorCode::ResourceExhausted, "Video output exceeds the reserved packet bound")};
     if (!format_ || !origin_ || !size || !pts || (packet->dts && !dts))

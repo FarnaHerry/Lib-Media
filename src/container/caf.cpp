@@ -30,23 +30,6 @@ AudioDescription ReadDescription(ByteView bytes) {
       Number<std::uint32_t>(bytes, 16), Number<std::uint32_t>(bytes, 20), channels, Number<std::uint32_t>(bytes, 28)};
 }
 
-ByteView AlacCookie(ByteView cookie, unsigned channels) {
-  if (cookie.size() == 24) return cookie;
-  if (cookie.size() == 48 && Number<std::uint32_t>(cookie, 24) == 24 &&
-      Number<std::uint32_t>(cookie, 28) == Tag("chan") && !Number<std::uint32_t>(cookie, 32)) {
-    const auto layout = channels == 1 ? (100u << 16) | 1 : (101u << 16) | 2;
-    if (Number<std::uint32_t>(cookie, 36) != layout)
-      Fail(ContainerErrorCode::Unsupported, "Unsupported ALAC channel layout in CAF");
-    return cookie.first(24);
-  }
-  if (cookie.size() == 48 && Number<std::uint32_t>(cookie) == 12 &&
-      Number<std::uint32_t>(cookie, 4) == Tag("frma") && Number<std::uint32_t>(cookie, 8) == Tag("alac") &&
-      Number<std::uint32_t>(cookie, 12) == 36 && Number<std::uint32_t>(cookie, 16) == Tag("alac") &&
-      !Number<std::uint32_t>(cookie, 20))
-    return cookie.last(24);
-  Fail(Invalid, "Invalid CAF ALAC cookie");
-}
-
 struct PacketTable {
   std::int64_t count, valid, priming, remainder;
 
@@ -139,6 +122,7 @@ public:
     MediaTrack track{.id = 1, .kind = TrackKind::Audio, .timescale = config_.sample_rate,
         .descriptions = {{.codec = CodecId::Alac, .initialization_data = Bytes(cookie.begin(), cookie.end()),
             .sample_rate = config_.sample_rate, .channel_count = config_.channels}}};
+    if (config_.channels > 2) track.descriptions.front().speaker_mask = config_.SpeakerMask();
     if (priming_) track.priming_samples = static_cast<std::uint64_t>(priming_);
     if (audible_end_ < samples) track.padding_samples = static_cast<std::uint64_t>(samples - audible_end_);
     start = At(0);
@@ -222,8 +206,9 @@ public:
     Put(header, pcm.bits);
     if (alac_) {
       Put(header, Tag("kuki"));
-      Put<std::int64_t>(header, 24);
+      Put<std::int64_t>(header, alac_->channels > 2 ? 48 : 24);
       Append(header, description.initialization_data);
+      if (alac_->channels > 2) AppendAlacLayout(header);
     } else if (const auto layout = WritePcmChannelLayout(description); !layout.empty()) {
       Put(header, Tag("chan"));
       Put<std::int64_t>(header, layout.size());
@@ -366,7 +351,7 @@ std::unique_ptr<ContainerReader> OpenCafReader(ContainerInput input) {
     } else if (type == Tag("kuki")) {
       if (cookie) Fail(Invalid, "Duplicate CAF Magic Cookie chunk");
       cookie = Chunk{offset, length};
-    } else if (type == Tag("chan") && description.format == Tag("lpcm")) {
+    } else if (type == Tag("chan")) {
       if (!layout.empty() || length < 12 || length > 4096) Fail(Invalid, "Invalid CAF Channel Layout chunk");
       layout = input.ReadBytes(static_cast<std::size_t>(length));
     } else if (type == Tag("desc")) {
@@ -376,7 +361,8 @@ std::unique_ptr<ContainerReader> OpenCafReader(ContainerInput input) {
   }
   if (!data) Fail(Invalid, "CAF is missing its Audio Data chunk");
   if (description.format == Tag("alac")) {
-    if (description.channels > 2) Fail(ContainerErrorCode::Unsupported, "CAF ALAC requires mono or stereo");
+    if (description.channels == 6 && !layout.empty() && Number<std::uint32_t>(layout) != AlacLayout51)
+      Fail(ContainerErrorCode::Unsupported, "Unsupported 5.1 ALAC layout in CAF");
     if (!cookie || !table || (cookie->size != 24 && cookie->size != 48))
       Fail(Invalid, "CAF ALAC needs a cookie and packet table");
     if (table->size > MaxContainerMetadata) Fail(ContainerErrorCode::LimitExceeded, "CAF packet table exceeds its byte budget");
@@ -384,7 +370,7 @@ std::unique_ptr<ContainerReader> OpenCafReader(ContainerInput input) {
     const auto bytes = input.ReadBytes(static_cast<std::size_t>(cookie->size));
     input.Seek(table->offset);
     const auto packets = input.ReadBytes(static_cast<std::size_t>(table->size));
-    return std::make_unique<CafAlacReader>(std::move(input), description, *data, AlacCookie(bytes, description.channels), packets);
+    return std::make_unique<CafAlacReader>(std::move(input), description, *data, AlacCookie(bytes, Invalid), packets);
   }
   if (description.format != Tag("lpcm") || description.flags & ~3u || description.packet_frames != 1)
     Fail(ContainerErrorCode::Unsupported, "Unsupported CAF audio description");
@@ -418,7 +404,8 @@ void ValidateCaf(std::span<const MediaTrack> tracks) {
     return;
   }
   const auto alac = ParseAlac(description.initialization_data, WriteError);
-  if (description.sample_rate != alac.sample_rate || description.channel_count != alac.channels)
+  if (description.sample_rate != alac.sample_rate || description.channel_count != alac.channels ||
+      (description.speaker_mask && description.speaker_mask != alac.SpeakerMask()))
     Fail(WriteError, "CAF ALAC track metadata differs from its cookie");
   if (track.edits.size() > 1 || (!track.edits.empty() && !track.edits.front().media_start))
     Fail(ContainerErrorCode::Unsupported, "CAF ALAC requires a single contiguous presentation interval");
